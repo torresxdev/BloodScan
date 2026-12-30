@@ -1,0 +1,588 @@
+namespace bloodscan
+
+/// TCP scan engine selection.
+@derive(Copy, Eq)
+pub enum ScanMode {
+    Auto,
+    Connect,
+    Syn,
+}
+
+/// Output format on stdout.
+@derive(Copy, Eq)
+pub enum OutputFormat {
+    Human,
+    Json,
+    Ndjson,
+}
+
+/// Terminal banner presentation preference.
+@derive(Copy, Eq)
+pub enum BannerPref {
+    Auto,
+    Always,
+    Never,
+}
+
+/// A CLI validation failure with its process exit code and schema error code.
+@derive(std.Eq, std.Show)
+pub struct CliError {
+    pub exit_code: u8,
+    pub code: str,
+    pub message: str,
+}
+
+/// The fully validated BloodScan command-line configuration.
+pub struct CliConfig {
+    pub targets: Vec<str>,
+    pub ports_spec: str,
+    pub mode: ScanMode,
+    pub timeout_ms: u64,
+    pub tries: u8,
+    pub concurrency: Option<u64>,
+    pub rate_pps: Option<u64>,
+    pub excludes: Vec<str>,
+    pub max_targets: u64,
+    pub all_addresses: bool,
+    pub format: OutputFormat,
+    pub output_file: Option<str>,
+    pub no_nmap: bool,
+    pub nmap_path: str,
+    pub quiet: bool,
+    pub no_progress: bool,
+    pub banner: BannerPref,
+    pub mono: bool,
+    pub nmap_args: Vec<str>,
+}
+
+/// Outcome of parsing argv: run normally, or exit with informational text.
+pub enum CliParseResult {
+    Run(CliConfig),
+    Exit { code: u8, text: str },
+}
+
+/// Canonical spelling of a scan mode.
+pub fn ScanMode.as_str(m: ScanMode) -> str {
+    match m {
+        .Auto => "auto",
+        .Connect => "connect",
+        .Syn => "syn",
+    }
+}
+
+@derive(cli.Command)
+@cli.Command(
+    name: "bloodscan",
+    version: "0.1.0",
+    about: "Fast TCP port scanner",
+    after_help: "Use -- to pass arguments verbatim to nmap.",
+)
+struct Args {
+    @cli.Command(positional: true, help: "Targets: IPv4/IPv6 literals, IPv4 CIDR, comma lists, hostnames")
+    operands: Vec<cli.RawOperand>,
+
+    @cli.Command(short: "p", long: "ports", default: "1-65535", value_name: "SPEC", help: "Port specification")
+    ports: str,
+
+    @cli.Command(long: "mode", default: "auto", value_name: "MODE", help: "Scan mode: auto, connect, syn")
+    mode: str,
+
+    @cli.Command(long: "timeout", default: "1000", value_name: "MS", help: "Per-attempt timeout in milliseconds")
+    timeout: u64,
+
+    @cli.Command(long: "tries", default: "1", value_name: "N", help: "Total attempts per port (1-8)")
+    tries: u64,
+
+    @cli.Command(long: "concurrency", value_name: "N|auto", help: "Maximum in-flight probes")
+    concurrency: Option<str>,
+
+    @cli.Command(long: "rate", value_name: "PPS|auto", help: "Probe rate in packets per second")
+    rate: Option<str>,
+
+    @cli.Command(long: "exclude", value_name: "LIST", help: "IPs or IPv4 CIDRs to exclude")
+    excludes: Vec<str>,
+
+    @cli.Command(long: "max-targets", default: "1024", value_name: "N", help: "Maximum scanned addresses")
+    max_targets: u64,
+
+    @cli.Command(long: "all-addresses", help: "Scan every resolved A/AAAA address")
+    all_addresses: bool,
+
+    @cli.Command(long: "json", help: "Emit one JSON document")
+    json: bool,
+
+    @cli.Command(long: "ndjson", help: "Emit NDJSON event stream")
+    ndjson: bool,
+
+    @cli.Command(short: "o", long: "output", value_name: "FILE", help: "Tee results to FILE")
+    output: Option<str>,
+
+    @cli.Command(long: "no-nmap", help: "Skip nmap handoff")
+    no_nmap: bool,
+
+    @cli.Command(long: "nmap-path", default: "nmap", value_name: "PATH", help: "Nmap binary path")
+    nmap_path: str,
+
+    @cli.Command(short: "q", long: "quiet", help: "Suppress stderr output and skip nmap")
+    quiet: bool,
+
+    @cli.Command(long: "no-progress", help: "Disable progress output")
+    no_progress: bool,
+
+    @cli.Command(long: "banner", help: "Always show the banner")
+    banner_flag: bool,
+
+    @cli.Command(long: "no-banner", help: "Never show the banner")
+    no_banner: bool,
+
+    @cli.Command(long: "mono", help: "Disable ANSI color")
+    mono: bool,
+}
+
+fn invalid_option(message: str) -> CliError {
+    CliError {
+        exit_code: 2,
+        code: "invalid_option",
+        message: message.clone(),
+    }
+}
+
+fn parse_number(raw: str, flag: str) -> u64 fails { CliError } {
+    try {
+        std.num.parse_u64(raw)?
+    } catch {
+        _ => fail CliError {
+            exit_code: 2,
+            code: "invalid_option",
+            message: "invalid value for $flag: $raw",
+        }
+    }
+}
+
+/// Parse argv into either a runnable config or an informational exit.
+pub fn parse_cli_result(args: Vec<str>) -> CliParseResult fails { CliError } {
+    let parsed = try {
+        cli.parse<Args>(args)?
+    } catch {
+        u => {
+            let code = u.code
+            let text = cli.show(move u)
+            if code == 0 {
+                return .Exit {
+                    code: 0,
+                    text: text,
+                }
+            }
+            fail CliError {
+                exit_code: 2,
+                code: "invalid_option",
+                message: text,
+            }
+        }
+    }
+
+    let targets = Vec.new<str>()
+    let nmap_args = Vec.new<str>()
+    for operand in parsed.operands {
+        let text = operand.path.display_safe()
+        if operand.after_double_dash {
+            nmap_args.push(text)
+        } else {
+            targets.push(text)
+        }
+    }
+
+    if targets.is_empty() {
+        fail invalid_option("at least one target is required")
+    }
+    if parsed.json && parsed.ndjson {
+        fail invalid_option("--json and --ndjson are mutually exclusive")
+    }
+    if parsed.timeout == 0 {
+        fail invalid_option("--timeout must be greater than 0")
+    }
+    if parsed.tries == 0 || parsed.tries > 8 {
+        fail invalid_option("--tries must be between 1 and 8")
+    }
+    if parsed.max_targets == 0 {
+        fail invalid_option("--max-targets must be greater than 0")
+    }
+    if parsed.banner_flag && parsed.no_banner {
+        fail invalid_option("--banner and --no-banner are mutually exclusive")
+    }
+
+    let mode: ScanMode = if parsed.mode == "auto" {
+        .Auto
+    } else if parsed.mode == "connect" {
+        .Connect
+    } else if parsed.mode == "syn" {
+        fail CliError {
+            exit_code: 2,
+            code: "unsupported_mode",
+            message: "syn mode is not supported in this version",
+        }
+    } else {
+        fail invalid_option("invalid --mode value: ${parsed.mode}")
+    }
+
+    let concurrency: Option<u64> = match parsed.concurrency {
+        .None => .None,
+        .Some(raw) => {
+            if raw == "auto" {
+                .None
+            } else {
+                let n = parse_number(raw, "--concurrency")?
+                if n == 0 {
+                    fail invalid_option("--concurrency must be greater than 0")
+                }
+                .Some(n)
+            }
+        }
+    }
+
+    let rate: Option<u64> = match parsed.rate {
+        .None => .None,
+        .Some(raw) => {
+            if raw == "auto" {
+                .None
+            } else {
+                .Some(parse_number(raw, "--rate")?)
+            }
+        }
+    }
+
+    let output_file: Option<str> = match parsed.output {
+        .None => .None,
+        .Some(path) => {
+            if path == "-" {
+                fail invalid_option("-o - is not supported")
+            }
+            .Some(path)
+        }
+    }
+
+    let format: OutputFormat = if parsed.json {
+        .Json
+    } else if parsed.ndjson {
+        .Ndjson
+    } else {
+        .Human
+    }
+
+    let banner: BannerPref = if parsed.banner_flag {
+        .Always
+    } else if parsed.no_banner {
+        .Never
+    } else {
+        .Auto
+    }
+
+    .Run(CliConfig {
+        targets: targets,
+        ports_spec: parsed.ports,
+        mode: mode,
+        timeout_ms: parsed.timeout,
+        tries: parsed.tries.to_u8(),
+        concurrency: concurrency,
+        rate_pps: rate,
+        excludes: parsed.excludes,
+        max_targets: parsed.max_targets,
+        all_addresses: parsed.all_addresses,
+        format: format,
+        output_file: output_file,
+        no_nmap: parsed.no_nmap,
+        nmap_path: parsed.nmap_path,
+        quiet: parsed.quiet,
+        no_progress: parsed.no_progress,
+        banner: banner,
+        mono: parsed.mono,
+        nmap_args: nmap_args,
+    })
+}
+
+/// Parse and validate BloodScan CLI arguments.
+pub fn parse_cli(args: Vec<str>) -> CliConfig fails { CliError } {
+    match parse_cli_result(args)? {
+        .Run(config) => config,
+        .Exit { code, text } => fail CliError {
+            exit_code: code,
+            code: "help",
+            message: text,
+        },
+    }
+}
+
+test "parses defaults" {
+    let c = parse_cli(["127.0.0.1"])?
+    assert c.targets.len() == 1
+    assert c.targets[0] == "127.0.0.1"
+    assert c.ports_spec == "1-65535"
+    assert c.mode == .Auto
+    assert c.timeout_ms == 1000
+    assert c.tries == 1
+    assert c.concurrency.is_none()
+    assert c.rate_pps.is_none()
+    assert c.excludes.len() == 0
+    assert c.max_targets == 1024
+    assert !c.all_addresses
+    assert c.format == .Human
+    assert c.output_file.is_none()
+    assert !c.no_nmap
+    assert c.nmap_path == "nmap"
+    assert !c.quiet
+    assert !c.no_progress
+    assert c.banner == .Auto
+    assert !c.mono
+    assert c.nmap_args.len() == 0
+}
+
+test "parses every flag" {
+    let c = parse_cli([
+        "10.0.0.1",
+        "-p",
+        "top100",
+        "--mode",
+        "connect",
+        "--timeout",
+        "250",
+        "--tries",
+        "3",
+        "--concurrency",
+        "128",
+        "--rate",
+        "0",
+        "--exclude",
+        "10.0.0.0/8,10.1.0.0/16",
+        "--max-targets",
+        "2048",
+        "--all-addresses",
+        "--json",
+        "-o",
+        "out.json",
+        "--no-nmap",
+        "--nmap-path",
+        "/usr/bin/nmap",
+        "-q",
+        "--no-progress",
+        "--banner",
+        "--mono",
+    ])?
+    assert c.targets.len() == 1
+    assert c.ports_spec == "top100"
+    assert c.mode == .Connect
+    assert c.timeout_ms == 250
+    assert c.tries == 3
+    assert c.concurrency == .Some(128)
+    assert c.rate_pps == .Some(0)
+    assert c.excludes.len() == 1
+    assert c.excludes[0] == "10.0.0.0/8,10.1.0.0/16"
+    assert c.max_targets == 2048
+    assert c.all_addresses
+    assert c.format == .Json
+    assert c.output_file == .Some("out.json")
+    assert c.no_nmap
+    assert c.nmap_path == "/usr/bin/nmap"
+    assert c.quiet
+    assert c.no_progress
+    assert c.banner == .Always
+    assert c.mono
+}
+
+test "supports auto limits, ndjson, output and no-banner" {
+    let c = parse_cli([
+        "example.com",
+        "1.1.1.1",
+        "--concurrency",
+        "auto",
+        "--rate",
+        "auto",
+        "--ndjson",
+        "--output",
+        "results.ndjson",
+        "--no-banner",
+    ])?
+    assert c.targets.len() == 2
+    assert c.targets[0] == "example.com"
+    assert c.targets[1] == "1.1.1.1"
+    assert c.concurrency.is_none()
+    assert c.rate_pps.is_none()
+    assert c.format == .Ndjson
+    assert c.output_file == .Some("results.ndjson")
+    assert c.banner == .Never
+    assert c.mode.as_str() == "auto"
+    assert ScanMode.Connect.as_str() == "connect"
+    assert ScanMode.Syn.as_str() == "syn"
+}
+
+test "parses repeated exclude flags" {
+    let c = parse_cli([
+        "--exclude",
+        "10.0.0.0/8",
+        "--exclude",
+        "192.168.0.0/16",
+        "192.0.2.1",
+    ])?
+    assert c.targets.len() == 1
+    assert c.targets[0] == "192.0.2.1"
+    assert c.excludes.len() == 2
+    assert c.excludes[0] == "10.0.0.0/8"
+    assert c.excludes[1] == "192.168.0.0/16"
+}
+
+test "captures everything after double dash verbatim" {
+    let c = parse_cli([
+        "192.0.2.1",
+        "-p",
+        "80",
+        "--",
+        "-sV",
+        "--script",
+        "banner",
+        "-p",
+        "1-100",
+        "--",
+        "literal",
+    ])?
+    assert c.targets.len() == 1
+    assert c.targets[0] == "192.0.2.1"
+    assert c.ports_spec == "80"
+    assert c.nmap_args.len() == 7
+    assert c.nmap_args[0] == "-sV"
+    assert c.nmap_args[1] == "--script"
+    assert c.nmap_args[2] == "banner"
+    assert c.nmap_args[3] == "-p"
+    assert c.nmap_args[4] == "1-100"
+    assert c.nmap_args[5] == "--"
+    assert c.nmap_args[6] == "literal"
+}
+
+test "options may appear after positionals" {
+    let c = parse_cli(["192.0.2.1", "--json", "192.0.2.2", "--tries", "8"])?
+    assert c.targets.len() == 2
+    assert c.targets[0] == "192.0.2.1"
+    assert c.targets[1] == "192.0.2.2"
+    assert c.format == .Json
+    assert c.tries == 8
+}
+
+test "rejects conflicting json and ndjson" {
+    let code = try {
+        let _ = parse_cli(["192.0.2.1", "--json", "--ndjson"])?
+        "no_error"
+    } catch { e => e.code }
+    assert code == "invalid_option"
+}
+
+test "rejects invalid numeric ranges" {
+    let tries_zero = try {
+        let _ = parse_cli(["192.0.2.1", "--tries", "0"])?
+        "no_error"
+    } catch { e => e.code }
+    assert tries_zero == "invalid_option"
+    let tries_nine = try {
+        let _ = parse_cli(["192.0.2.1", "--tries", "9"])?
+        "no_error"
+    } catch { e => e.code }
+    assert tries_nine == "invalid_option"
+    let timeout_zero = try {
+        let _ = parse_cli(["192.0.2.1", "--timeout", "0"])?
+        "no_error"
+    } catch { e => e.code }
+    assert timeout_zero == "invalid_option"
+    let concurrency_zero = try {
+        let _ = parse_cli(["192.0.2.1", "--concurrency", "0"])?
+        "no_error"
+    } catch { e => e.code }
+    assert concurrency_zero == "invalid_option"
+    let max_zero = try {
+        let _ = parse_cli(["192.0.2.1", "--max-targets", "0"])?
+        "no_error"
+    } catch { e => e.code }
+    assert max_zero == "invalid_option"
+    let bad_number = try {
+        let _ = parse_cli(["192.0.2.1", "--timeout", "abc"])?
+        "no_error"
+    } catch { e => e.code }
+    assert bad_number == "invalid_option"
+}
+
+test "rejects invalid combinations and missing targets" {
+    let no_targets = try {
+        let _ = parse_cli(["--json"])?
+        "no_error"
+    } catch { e => e.code }
+    assert no_targets == "invalid_option"
+    let dash_output = try {
+        let _ = parse_cli(["192.0.2.1", "-o", "-"])?
+        "no_error"
+    } catch { e => e.code }
+    assert dash_output == "invalid_option"
+    let both_banner = try {
+        let _ = parse_cli(["192.0.2.1", "--banner", "--no-banner"])?
+        "no_error"
+    } catch { e => e.code }
+    assert both_banner == "invalid_option"
+    let bad_mode = try {
+        let _ = parse_cli(["192.0.2.1", "--mode", "fast"])?
+        "no_error"
+    } catch { e => e.code }
+    assert bad_mode == "invalid_option"
+    let unknown = try {
+        let _ = parse_cli(["192.0.2.1", "--bogus"])?
+        "no_error"
+    } catch { e => e.code }
+    assert unknown == "invalid_option"
+}
+
+test "rejects syn mode as unsupported" {
+    let error = try {
+        let _ = parse_cli(["192.0.2.1", "--mode", "syn"])?
+        CliError { exit_code: 0, code: "no_error", message: "" }
+    } catch { e => e }
+    assert error.exit_code == 2
+    assert error.code == "unsupported_mode"
+}
+
+test "handles help and version cleanly" {
+    let help = parse_cli_result(["--help"])?
+    match help {
+        .Exit { code, text } => {
+            assert code == 0
+            assert text.contains("bloodscan")
+            assert text.contains("--max-targets")
+        }
+        .Run(_) => assert false
+    }
+    let short_help = parse_cli_result(["-h"])?
+    match short_help {
+        .Exit { code, .. } => assert code == 0,
+        .Run(_) => assert false,
+    }
+    let version = parse_cli_result(["--version"])?
+    match version {
+        .Exit { code, text } => {
+            assert code == 0
+            assert text.contains("0.1.0")
+        }
+        .Run(_) => assert false,
+    }
+    let err = try {
+        let _ = parse_cli(["--help"])?
+        CliError { exit_code: 99, code: "no_error", message: "" }
+    } catch { e => e }
+    assert err.exit_code == 0
+    assert err.message.contains("bloodscan")
+}
+
+test "rejects invalid concurrency and rate values" {
+    let bad_rate = try {
+        let _ = parse_cli(["192.0.2.1", "--rate", "fast"])?
+        "no_error"
+    } catch { e => e.code }
+    assert bad_rate == "invalid_option"
+    let bad_concurrency = try {
+        let _ = parse_cli(["192.0.2.1", "--concurrency", "lots"])?
+        "no_error"
+    } catch { e => e.code }
+    assert bad_concurrency == "invalid_option"
+}

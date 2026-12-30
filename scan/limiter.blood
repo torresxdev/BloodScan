@@ -1,0 +1,207 @@
+namespace bloodscan.scan
+
+@derive(Copy)
+pub struct TokenBucket {
+    rate_pps: u64,
+    interval_ns: u64,
+    next_ns: u64,
+}
+
+pub fn TokenBucket.new(rate_pps: u64, now_ns: u64) -> TokenBucket {
+    let interval = if rate_pps == 0 {
+        0u64
+    } else {
+        1_000_000_000u64 / rate_pps
+    }
+    TokenBucket {
+        rate_pps: rate_pps,
+        interval_ns: interval,
+        next_ns: now_ns,
+    }
+}
+
+pub fn TokenBucket.try_take(mut tb: TokenBucket, now_ns: u64) -> bool {
+    if tb.rate_pps == 0 || tb.interval_ns == 0 {
+        return true
+    }
+    if now_ns < tb.next_ns {
+        return false
+    }
+    tb.next_ns = now_ns + tb.interval_ns
+    true
+}
+
+pub fn TokenBucket.wait_ns(tb: TokenBucket, now_ns: u64) -> Option<u64> {
+    if tb.rate_pps == 0 || tb.interval_ns == 0 {
+        return .None
+    }
+    if now_ns >= tb.next_ns {
+        return .None
+    }
+    .Some(tb.next_ns - now_ns)
+}
+
+@derive(Copy)
+pub struct BackpressureController {
+    configured_cap: u64,
+    live_cap: u64,
+    clean_since_grow: u64,
+    stalled_at_one_since_ns: Option<u64>,
+    warned: bool,
+}
+
+pub fn BackpressureController.new(configured_cap: u64) -> BackpressureController {
+    let cap = if configured_cap < 1 {
+        1u64
+    } else {
+        configured_cap
+    }
+    BackpressureController {
+        configured_cap: cap,
+        live_cap: cap,
+        clean_since_grow: 0,
+        stalled_at_one_since_ns: .None,
+        warned: false,
+    }
+}
+
+pub fn BackpressureController.on_backpressure(
+    mut bc: BackpressureController,
+    now_ns: u64,
+) -> bool {
+    if bc.live_cap > 1 {
+        bc.live_cap = bc.live_cap / 2
+        if bc.live_cap < 1 {
+            bc.live_cap = 1
+        }
+    }
+    bc.clean_since_grow = 0
+    if bc.live_cap == 1 && bc.stalled_at_one_since_ns.is_none() {
+        bc.stalled_at_one_since_ns = .Some(now_ns)
+    }
+    let first = !bc.warned
+    bc.warned = true
+    first
+}
+
+pub fn BackpressureController.on_clean_completion(mut bc: BackpressureController) {
+    bc.stalled_at_one_since_ns = .None
+    bc.clean_since_grow += 1
+    if bc.clean_since_grow >= 100 {
+        bc.clean_since_grow = 0
+        if bc.live_cap < bc.configured_cap {
+            bc.live_cap += 1
+        }
+    }
+}
+
+pub fn BackpressureController.should_abort(bc: BackpressureController, now_ns: u64) -> bool {
+    if bc.live_cap != 1 {
+        return false
+    }
+    match bc.stalled_at_one_since_ns {
+        .Some(start) => now_ns >= start && now_ns - start >= 5_000_000_000u64,
+        .None => false,
+    }
+}
+
+pub fn BackpressureController.current_cap(bc: BackpressureController) -> u64 {
+    bc.live_cap
+}
+
+test "token bucket paces tokens and supports unbounded rate" {
+    let unlimited = TokenBucket.new(0u64, 0u64)
+    assert unlimited.try_take(0u64)
+    assert unlimited.try_take(1u64)
+    assert unlimited.wait_ns(123u64).is_none()
+
+    let tb = TokenBucket.new(10u64, 1_000_000_000u64)
+    assert tb.wait_ns(1_000_000_000u64).is_none()
+    assert tb.try_take(1_000_000_000u64)
+    assert tb.wait_ns(1_000_000_000u64) == .Some(100_000_000u64)
+    assert !tb.try_take(1_050_000_000u64)
+    assert tb.wait_ns(1_050_000_000u64) == .Some(50_000_000u64)
+    assert !tb.try_take(1_099_999_999u64)
+    assert tb.wait_ns(1_099_999_999u64) == .Some(1u64)
+    assert tb.try_take(1_100_000_000u64)
+    assert tb.wait_ns(1_100_000_000u64) == .Some(100_000_000u64)
+
+    assert tb.try_take(5_000_000_000u64)
+    assert tb.wait_ns(5_000_000_000u64) == .Some(100_000_000u64)
+    assert !tb.try_take(5_000_000_000u64)
+
+    let fast = TokenBucket.new(2_000_000_000u64, 0u64)
+    assert fast.try_take(0u64)
+    assert fast.try_take(0u64)
+    assert fast.wait_ns(0u64).is_none()
+}
+
+test "backpressure halves cap and warns once" {
+    let bc = BackpressureController.new(8u64)
+    assert bc.current_cap() == 8
+    assert bc.on_backpressure(100u64)
+    assert bc.current_cap() == 4
+    assert !bc.on_backpressure(200u64)
+    assert bc.current_cap() == 2
+    assert !bc.on_backpressure(300u64)
+    assert bc.current_cap() == 1
+    assert !bc.on_backpressure(400u64)
+    assert bc.current_cap() == 1
+
+    let one = BackpressureController.new(1u64)
+    assert one.current_cap() == 1
+    assert one.on_backpressure(10u64)
+    assert one.current_cap() == 1
+}
+
+test "backpressure recovers one slot per hundred clean completions" {
+    let bc = BackpressureController.new(4u64)
+    assert bc.on_backpressure(0u64)
+    assert bc.current_cap() == 2
+    let i: u64 = 0
+    while i < 99 {
+        bc.on_clean_completion()
+        i += 1
+    }
+    assert bc.current_cap() == 2
+    bc.on_clean_completion()
+    assert bc.current_cap() == 3
+    let j: u64 = 0
+    while j < 100 {
+        bc.on_clean_completion()
+        j += 1
+    }
+    assert bc.current_cap() == 4
+    let k: u64 = 0
+    while k < 200 {
+        bc.on_clean_completion()
+        k += 1
+    }
+    assert bc.current_cap() == 4
+}
+
+test "backpressure aborts after five seconds stalled at one" {
+    let bc = BackpressureController.new(4u64)
+    assert bc.on_backpressure(1_000u64)
+    assert bc.current_cap() == 2
+    assert bc.on_backpressure(2_000u64) == false
+    assert bc.current_cap() == 1
+    assert !bc.should_abort(2_000u64 + 4_999_999_999u64)
+    assert bc.should_abort(2_000u64 + 5_000_000_000u64)
+
+    bc.on_clean_completion()
+    assert !bc.should_abort(2_000u64 + 5_000_000_000u64)
+    assert bc.current_cap() == 1
+    assert !bc.on_backpressure(10_000_000_000u64)
+    assert !bc.should_abort(10_000_000_000u64 + 4_999_999_999u64)
+    assert bc.should_abort(10_000_000_000u64 + 5_000_000_000u64)
+
+    let n: u64 = 0
+    while n < 99 {
+        bc.on_clean_completion()
+        n += 1
+    }
+    assert bc.current_cap() == 1
+    bc.on_clean_completion()
+    assert bc.current_cap() == 2
+}

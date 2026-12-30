@@ -1,0 +1,530 @@
+namespace bloodscan.scan
+
+pub struct HostResult {
+    pub counts: HostCounts,
+    pub open_ports: Vec<u16>,
+    pub duration_ms: u64,
+}
+
+pub struct ScanState {
+    host_count: u64,
+    port_count: u64,
+    remaining: Vec<u64>,
+    counts: Vec<HostCounts>,
+    open_ports: Vec<Vec<u16>>,
+    start_ns: Vec<u64>,
+    done_ns: Vec<u64>,
+}
+
+pub fn ScanState.new(host_count: u64, port_count: u64, start_ns: u64) -> ScanState {
+    let zero = HostCounts {
+        scanned: 0,
+        open: 0,
+        closed: 0,
+        filtered: 0,
+        unknown: 0,
+    }
+    let open_ports: Vec<Vec<u16>> = Vec.with_capacity(host_count)
+    let i: u64 = 0
+    while i < host_count {
+        open_ports.push(Vec.new())
+        i += 1
+    }
+    ScanState {
+        host_count: host_count,
+        port_count: port_count,
+        remaining: Vec.filled(host_count, port_count),
+        counts: Vec.filled(host_count, zero),
+        open_ports: open_ports,
+        start_ns: Vec.filled(host_count, start_ns),
+        done_ns: Vec.filled(host_count, start_ns),
+    }
+}
+
+pub fn ScanState.record_open(
+    mut st: ScanState,
+    host_idx: u64,
+    port: u16,
+    now_ns: u64,
+) -> bool {
+    if st.remaining[host_idx] == 0 {
+        return false
+    }
+    st.remaining[host_idx] -= 1
+    st.counts[host_idx].scanned += 1
+    st.counts[host_idx].open += 1
+    st.open_ports[host_idx].push(port)
+    st.complete_if_done(host_idx, now_ns)
+}
+
+pub fn ScanState.record_closed(mut st: ScanState, host_idx: u64, now_ns: u64) -> bool {
+    if st.remaining[host_idx] == 0 {
+        return false
+    }
+    st.remaining[host_idx] -= 1
+    st.counts[host_idx].scanned += 1
+    st.counts[host_idx].closed += 1
+    st.complete_if_done(host_idx, now_ns)
+}
+
+pub fn ScanState.record_filtered(mut st: ScanState, host_idx: u64, now_ns: u64) -> bool {
+    if st.remaining[host_idx] == 0 {
+        return false
+    }
+    st.remaining[host_idx] -= 1
+    st.counts[host_idx].scanned += 1
+    st.counts[host_idx].filtered += 1
+    st.complete_if_done(host_idx, now_ns)
+}
+
+pub fn ScanState.finalize_interrupted(mut st: ScanState, now_ns: u64) {
+    let n = st.host_count
+    let i: u64 = 0
+    while i < n {
+        let rem = st.remaining[i]
+        if rem > 0 {
+            st.remaining[i] = 0
+            let scanned = st.counts[i].scanned
+            let unknown = st.counts[i].unknown
+            st.counts[i].scanned = scanned + rem
+            st.counts[i].unknown = unknown + rem
+            st.done_ns[i] = now_ns
+        }
+        i += 1
+    }
+}
+
+pub fn ScanState.total_done(st: ScanState) -> u64 {
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < st.counts.len() {
+        total += st.counts[i].scanned
+        i += 1
+    }
+    total
+}
+
+pub fn ScanState.total_open(st: ScanState) -> u64 {
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < st.counts.len() {
+        total += st.counts[i].open
+        i += 1
+    }
+    total
+}
+
+pub fn ScanState.summary(st: ScanState) -> HostCounts {
+    let total = HostCounts {
+        scanned: 0,
+        open: 0,
+        closed: 0,
+        filtered: 0,
+        unknown: 0,
+    }
+    let i: u64 = 0
+    while i < st.counts.len() {
+        let c = st.counts[i]
+        total.scanned += c.scanned
+        total.open += c.open
+        total.closed += c.closed
+        total.filtered += c.filtered
+        total.unknown += c.unknown
+        i += 1
+    }
+    total
+}
+
+pub fn ScanState.into_host_results(move st: ScanState) -> Vec<HostResult> {
+    let ScanState {
+        host_count,
+        counts,
+        open_ports,
+        start_ns,
+        done_ns,
+        ..
+    } = st
+    let counts = counts
+    let open_ports = open_ports
+    let start_ns = start_ns
+    let done_ns = done_ns
+    let results: Vec<HostResult> = Vec.with_capacity(host_count)
+    let left = host_count
+    while left > 0 {
+        left -= 1
+        let counts_i: HostCounts = counts.try_pop() ?? HostCounts {
+            scanned: 0,
+            open: 0,
+            closed: 0,
+            filtered: 0,
+            unknown: 0,
+        }
+        let ports: Vec<u16> = open_ports.try_pop() ?? Vec.new()
+        let start = start_ns.try_pop() ?? 0u64
+        let done = done_ns.try_pop() ?? 0u64
+        ports.sort()
+        let duration_ms = if done >= start {
+            (done - start) / 1_000_000u64
+        } else {
+            0
+        }
+        results.push(HostResult {
+            counts: counts_i,
+            open_ports: ports,
+            duration_ms: duration_ms,
+        })
+    }
+    results.reverse()
+    results
+}
+
+priv fn ScanState.complete_if_done(mut st: ScanState, host_idx: u64, now_ns: u64) -> bool {
+    if st.remaining[host_idx] == 0 {
+        st.done_ns[host_idx] = now_ns
+        true
+    } else {
+        false
+    }
+}
+
+pub struct SlotPool {
+    capacity: u64,
+    fds: Vec<i32>,
+    host_idxs: Vec<u64>,
+    port_idxs: Vec<u64>,
+    ports: Vec<u16>,
+    attempts: Vec<u8>,
+    active: Vec<bool>,
+    free: Vec<u64>,
+}
+
+pub fn SlotPool.new(cap: u64) -> SlotPool {
+    let fds: Vec<i32> = Vec.filled(cap, -1i32)
+    let host_idxs: Vec<u64> = Vec.filled(cap, 0u64)
+    let port_idxs: Vec<u64> = Vec.filled(cap, 0u64)
+    let ports: Vec<u16> = Vec.filled(cap, 0u16)
+    let attempts: Vec<u8> = Vec.filled(cap, 0u8)
+    let active: Vec<bool> = Vec.filled(cap, false)
+    let free: Vec<u64> = Vec.with_capacity(cap)
+    let i = cap
+    while i > 0 {
+        i -= 1
+        free.push(i)
+    }
+    SlotPool {
+        capacity: cap,
+        fds: fds,
+        host_idxs: host_idxs,
+        port_idxs: port_idxs,
+        ports: ports,
+        attempts: attempts,
+        active: active,
+        free: free,
+    }
+}
+
+pub fn SlotPool.acquire(mut p: SlotPool) -> Option<u64> {
+    match p.free.try_pop() {
+        .Some(slot) => {
+            p.active[slot] = true
+            p.fds[slot] = -1
+            p.host_idxs[slot] = 0
+            p.port_idxs[slot] = 0
+            p.ports[slot] = 0
+            p.attempts[slot] = 0
+            .Some(slot)
+        },
+        .None => .None,
+    }
+}
+
+pub fn SlotPool.release(mut p: SlotPool, slot: u64) {
+    if slot >= p.capacity || !p.active[slot] {
+        return
+    }
+    p.active[slot] = false
+    p.fds[slot] = -1
+    p.host_idxs[slot] = 0
+    p.port_idxs[slot] = 0
+    p.ports[slot] = 0
+    p.attempts[slot] = 0
+    p.free.push(slot)
+}
+
+pub fn SlotPool.in_flight(p: SlotPool) -> u64 {
+    p.capacity - p.free.len()
+}
+
+pub fn SlotPool.is_active(p: SlotPool, slot: u64) -> bool {
+    slot < p.capacity && p.active[slot]
+}
+
+pub fn SlotPool.fd(p: SlotPool, slot: u64) -> i32 {
+    p.fds[slot]
+}
+
+pub fn SlotPool.set_fd(mut p: SlotPool, slot: u64, fd: i32) {
+    p.fds[slot] = fd
+}
+
+pub fn SlotPool.host_idx(p: SlotPool, slot: u64) -> u64 {
+    p.host_idxs[slot]
+}
+
+pub fn SlotPool.set_host_idx(mut p: SlotPool, slot: u64, host_idx: u64) {
+    p.host_idxs[slot] = host_idx
+}
+
+pub fn SlotPool.port_idx(p: SlotPool, slot: u64) -> u64 {
+    p.port_idxs[slot]
+}
+
+pub fn SlotPool.set_port_idx(mut p: SlotPool, slot: u64, port_idx: u64) {
+    p.port_idxs[slot] = port_idx
+}
+
+pub fn SlotPool.port(p: SlotPool, slot: u64) -> u16 {
+    p.ports[slot]
+}
+
+pub fn SlotPool.set_port(mut p: SlotPool, slot: u64, port: u16) {
+    p.ports[slot] = port
+}
+
+pub fn SlotPool.attempt(p: SlotPool, slot: u64) -> u8 {
+    p.attempts[slot]
+}
+
+pub fn SlotPool.set_attempt(mut p: SlotPool, slot: u64, attempt: u8) {
+    p.attempts[slot] = attempt
+}
+
+@budget(max_heap_allocs: 0, runtime: true)
+priv fn hot_path_zero_alloc(
+    mut iter: ProbeIter,
+    ports: [u16],
+    mut pool: SlotPool,
+    mut bucket: TokenBucket,
+    mut bp: BackpressureController,
+    mut st: ScanState,
+    start_ns: u64,
+) -> u64 {
+    let acc: u64 = 0
+    let probes: u64 = 0
+    while iter.next(ports) is .Some(p) {
+        probes += 1
+        acc += p.host_idx + p.port_idx + p.port.to_u64() + p.attempt.to_u64()
+        match pool.acquire() {
+            .Some(slot) => {
+                pool.set_fd(slot, 42)
+                pool.set_host_idx(slot, p.host_idx)
+                pool.set_port_idx(slot, p.port_idx)
+                pool.set_port(slot, p.port)
+                pool.set_attempt(slot, p.attempt)
+                acc += pool.fd(slot).to_u64() + pool.port(slot).to_u64()
+                if pool.is_active(slot) {
+                    acc += 1
+                }
+                pool.release(slot)
+            },
+            .None => (),
+        }
+    }
+    acc += probes
+
+    let t = start_ns
+    let i: u64 = 0
+    while i < 200 {
+        if bucket.try_take(t) {
+            acc += 1
+        }
+        let wait = bucket.wait_ns(t) ?? 0u64
+        acc += wait
+        t += 1_000_000
+        i += 1
+    }
+
+    if bp.on_backpressure(t) {
+        acc += 7
+    }
+    let j: u64 = 0
+    while j < 150 {
+        bp.on_clean_completion()
+        j += 1
+    }
+    acc += bp.current_cap()
+    if bp.should_abort(t) {
+        acc += 1000
+    }
+
+    let k: u64 = 0
+    while k < 4 {
+        if st.record_open(0, (k + 20).to_u16(), t) {
+            acc += 1
+        }
+        if st.record_open(1, (k + 40).to_u16(), t) {
+            acc += 1
+        }
+        if st.record_closed(0, t) {
+            acc += 1
+        }
+        if st.record_filtered(1, t) {
+            acc += 1
+        }
+        k += 1
+    }
+    acc += ScanState.total_done(st) + ScanState.total_open(st)
+    let sum = ScanState.summary(st)
+    acc + sum.scanned + sum.open + sum.closed + sum.filtered + sum.unknown
+}
+
+test "scan state records conclusions and finalizes host results" {
+    let st = ScanState.new(2, 3, 1_000_000u64)
+    assert ScanState.total_done(st) == 0
+    assert ScanState.total_open(st) == 0
+
+    assert !st.record_closed(0, 2_000_000u64)
+    assert !st.record_filtered(0, 3_000_000u64)
+    assert st.record_open(0, 443, 4_000_000u64)
+    assert !st.record_closed(0, 5_000_000u64)
+
+    assert !st.record_open(1, 80, 4_500_000u64)
+    assert !st.record_open(1, 22, 5_000_000u64)
+    assert st.record_closed(1, 6_500_000u64)
+
+    assert ScanState.total_done(st) == 6
+    assert ScanState.total_open(st) == 3
+    let sum = ScanState.summary(st)
+    assert sum.scanned == 6
+    assert sum.open == 3
+    assert sum.closed == 2
+    assert sum.filtered == 1
+    assert sum.unknown == 0
+
+    let results = st.into_host_results()
+    assert results.len() == 2
+    assert results[0].duration_ms == 3
+    assert results[0].counts.open == 1
+    assert results[0].counts.closed == 1
+    assert results[0].counts.filtered == 1
+    assert results[0].open_ports.len() == 1
+    assert results[0].open_ports[0] == 443
+
+    assert results[1].duration_ms == 5
+    assert results[1].counts.open == 2
+    assert results[1].counts.closed == 1
+    assert results[1].open_ports.len() == 2
+    assert results[1].open_ports[0] == 22
+    assert results[1].open_ports[1] == 80
+}
+
+test "interrupt finalization marks remaining ports unknown" {
+    let st = ScanState.new(2, 2, 0u64)
+    assert !st.record_open(0, 80, 4_000_000u64)
+    assert st.record_closed(0, 20_000_000u64)
+    assert !st.record_open(1, 443, 30_000_000u64)
+
+    st.finalize_interrupted(50_000_000u64)
+    assert ScanState.total_done(st) == 4
+    assert ScanState.total_open(st) == 2
+    let sum = ScanState.summary(st)
+    assert sum.scanned == 4
+    assert sum.open == 2
+    assert sum.closed == 1
+    assert sum.filtered == 0
+    assert sum.unknown == 1
+
+    st.finalize_interrupted(60_000_000u64)
+    let results = st.into_host_results()
+    assert results.len() == 2
+    assert results[0].counts.unknown == 0
+    assert results[0].duration_ms == 20
+    assert results[0].open_ports[0] == 80
+    assert results[1].counts.unknown == 1
+    assert results[1].counts.scanned == 2
+    assert results[1].duration_ms == 50
+    assert results[1].open_ports[0] == 443
+}
+
+test "slot pool acquires and releases dense slots" {
+    let pool = SlotPool.new(3)
+    assert SlotPool.in_flight(pool) == 0
+    assert !SlotPool.is_active(pool, 0)
+    assert SlotPool.fd(pool, 0) == -1
+
+    let s0 = SlotPool.acquire(mut pool) ?? 999u64
+    assert s0 == 0
+    assert SlotPool.is_active(pool, s0)
+    assert !SlotPool.is_active(pool, 1)
+    assert SlotPool.in_flight(pool) == 1
+    SlotPool.set_fd(mut pool, s0, 7)
+    SlotPool.set_host_idx(mut pool, s0, 2)
+    SlotPool.set_port_idx(mut pool, s0, 5)
+    SlotPool.set_port(mut pool, s0, 443)
+    SlotPool.set_attempt(mut pool, s0, 1u8)
+    assert SlotPool.fd(pool, s0) == 7
+    assert SlotPool.host_idx(pool, s0) == 2
+    assert SlotPool.port_idx(pool, s0) == 5
+    assert SlotPool.port(pool, s0) == 443
+    assert SlotPool.attempt(pool, s0) == 1u8
+
+    let s1 = SlotPool.acquire(mut pool) ?? 999u64
+    let s2 = SlotPool.acquire(mut pool) ?? 999u64
+    assert s1 == 1
+    assert s2 == 2
+    assert SlotPool.in_flight(pool) == 3
+    assert SlotPool.acquire(mut pool).is_none()
+
+    SlotPool.release(mut pool, s1)
+    assert SlotPool.in_flight(pool) == 2
+    assert !SlotPool.is_active(pool, s1)
+    assert SlotPool.fd(pool, s1) == -1
+    let s3 = SlotPool.acquire(mut pool) ?? 999u64
+    assert s3 == s1
+    assert SlotPool.in_flight(pool) == 3
+
+    SlotPool.release(mut pool, s0)
+    SlotPool.release(mut pool, s1)
+    SlotPool.release(mut pool, s2)
+    SlotPool.release(mut pool, s2)
+    SlotPool.release(mut pool, 99)
+    assert SlotPool.in_flight(pool) == 0
+    assert !SlotPool.is_active(pool, 0)
+    assert !SlotPool.is_active(pool, 99)
+
+    let empty = SlotPool.new(0)
+    assert SlotPool.in_flight(empty) == 0
+    assert SlotPool.acquire(mut empty).is_none()
+    assert !SlotPool.is_active(empty, 0)
+}
+
+test "hot loop allocates zero heap bytes after warmup" {
+    let ports: Vec<u16> = [80, 443, 8443]
+    let iter = ProbeIter.new(2, 3)
+    let pool = SlotPool.new(4)
+    let bucket = TokenBucket.new(100u64, 0u64)
+    let bp = BackpressureController.new(4)
+    let st = ScanState.new(2, 1000, 0u64)
+
+    let warm: u64 = 0
+    while warm < 100 {
+        st.record_open(0, warm.to_u16(), 0u64)
+        st.record_open(1, warm.to_u16(), 0u64)
+        warm += 1
+    }
+
+    let acc = hot_path_zero_alloc(
+        mut iter,
+        ports,
+        mut pool,
+        mut bucket,
+        mut bp,
+        mut st,
+        1_000u64,
+    )
+    assert acc > 0
+    assert ProbeIter.remaining(iter) == 0
+    assert SlotPool.in_flight(pool) == 0
+    assert ScanState.total_open(st) == 208
+    assert ScanState.total_done(st) == 216
+}
