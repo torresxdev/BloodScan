@@ -201,7 +201,7 @@ All 4 assumptions validated in isolated scratch packages (see
 
 **Verdict: GO directly to Stage 1 with Host-pure `std.sys.Poll`.**
 
-### Stage 1 — v0.1 Connect engine (Host-pure)
+### Stage 1 — v0.1 Connect engine (Host-pure — done)
 
 Tasks:
 
@@ -403,11 +403,11 @@ never interleave. Cleared on completion.
 
 ## 12. Immediate Next Steps
 
-1. Start **Stage 1 (v0.1 Connect engine)**: `sysinfo.blood`, `ports.blood`,
-   `targets.blood`, `cli.blood`, `scan/` (`plan`, `classify`, `state`,
-   `limiter`, `connect`), `output/` (`human`, `json`, `file`, `progress`),
-   `main.blood`, rootless netns fixtures, CI, and first `BENCHMARKS.md` v0.1
-   baseline.
+1. Start **Stage 2a (v0.2 Stateless SYN over raw L3 IPv4)**: `csrc/raw_sock.c/.h`,
+   `net/checksum.blood`, `net/cookie.blood`, `net/packet.blood`,
+   `net/raw_sock.blood`, `scan/syn.blood`, `main.blood` `--mode auto|syn`
+   wiring, rootless netns `T0`/`T1`/`T1-tun` SYN parity tests, and `B9`
+   all-filtered benchmarks in [BENCHMARKS.md](../BENCHMARKS.md).
 
 ## 13. Post-v1 Direction
 

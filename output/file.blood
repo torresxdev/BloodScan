@@ -1,0 +1,102 @@
+namespace bloodscan.output
+
+/// Atomically replaces `path` with `content` (used for `--json -o FILE`).
+pub fn write_atomic_output(
+    path: str,
+    content: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, content)?
+}
+
+/// Line-flushed streaming file sink for human and NDJSON `-o FILE` tees.
+/// Each `write_line` call writes the complete chunk with `write_all`.
+pub linear struct StreamFile {
+    fd: std.os.Fd,
+}
+
+/// Creates or truncates `path` and returns an open streaming sink.
+pub fn StreamFile.open(path: str) -> StreamFile needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    StreamFile {
+        fd: fd,
+    }
+}
+
+/// Writes `line` verbatim as one flushed write (callers include the newline).
+pub fn StreamFile.write_line(
+    mut f: StreamFile,
+    line: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_all(f.fd, line)?
+}
+
+/// Writes `content` verbatim as one flushed write.
+pub fn StreamFile.write_str(
+    mut f: StreamFile,
+    content: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_all(f.fd, content)?
+}
+
+/// Closes the streaming sink, propagating close failures.
+pub fn StreamFile.close(move f: StreamFile) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let StreamFile { fd, .. } = move f
+    std.sys.Fs.close(fd)?
+}
+
+/// Closes the streaming sink, ignoring close failures.
+pub fn StreamFile.close_quiet(move f: StreamFile) needs { std.sys.Fs } {
+    let StreamFile { fd, .. } = move f
+    std.sys.Fs.close_quiet(fd)
+}
+
+test "write atomic output writes content in memfs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/out")?
+        write_atomic_output("/out/result.json", "{\"ok\":true}\n")?
+        assert std.sys.Fs.read_text("/out/result.json")? == "{\"ok\":true}\n"
+    }
+}
+
+test "write atomic output replaces existing file" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/result.txt", "old")?
+        write_atomic_output("/result.txt", "new content")?
+        assert std.sys.Fs.read_text("/result.txt")? == "new content"
+    }
+}
+
+test "stream file writes lines and closes in memfs" {
+    provide { std.sys.MemFs } {
+        {
+            let sink = StreamFile.open("/scan.ndjson")?
+            defer StreamFile.close_quiet(move sink)
+            sink.write_line("line one\n")?
+            sink.write_line("line two\n")?
+            sink.write_str("tail")?
+        }
+        assert std.sys.Fs.read_text("/scan.ndjson")? == "line one\nline two\ntail"
+    }
+}
+
+test "stream file close propagates close on valid sink" {
+    provide { std.sys.MemFs } {
+        let sink = StreamFile.open("/close.txt")?
+        let write_result = try sink.write_line("x\n")
+        StreamFile.close(move sink)?
+        write_result?
+        assert std.sys.Fs.read_text("/close.txt")? == "x\n"
+    }
+}
+
+test "stream file open truncates and close quiet closes" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/human.txt", "previous contents")?
+        {
+            let sink = StreamFile.open("/human.txt")?
+            defer StreamFile.close_quiet(move sink)
+            sink.write_line("Open 10.10.11.5:22\n")?
+        }
+        assert std.sys.Fs.read_text("/human.txt")? == "Open 10.10.11.5:22\n"
+    }
+}

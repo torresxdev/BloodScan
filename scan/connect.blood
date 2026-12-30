@@ -1,0 +1,1458 @@
+namespace bloodscan.scan
+
+/// Events emitted by the connect engine as a scan progresses.
+pub enum ConnectEvent {
+    OpenPort { host_idx: u64, ip: std.sys.IpAddr, port: u16 },
+    HostDone { host_idx: u64, ip: std.sys.IpAddr, counts: HostCounts, duration_ms: u64 },
+    Progress { done: u64, total: u64, open: u64, pps: u64 },
+    Warning { code: str, message: str, target: Option<str> },
+}
+
+/// A fatal connect-engine failure.
+pub struct ConnectError {
+    pub code: str,
+    pub message: str,
+}
+
+/// Result of a connect-engine run.
+pub struct ConnectOutcome {
+    pub hosts: Vec<HostResult>,
+    pub summary: HostCounts,
+    pub duration_ms: u64,
+    pub complete: bool,
+    pub interrupted: bool,
+    pub backpressure_warned: bool,
+}
+
+const PROGRESS_INTERVAL_NS: u64 = 250_000_000u64
+const SIGNAL_TOKEN_RAW: u64 = std.u64.MAX - 2u64
+
+@derive(Copy)
+priv struct CallbackFailure {
+    code: u64,
+}
+
+priv fn zero_counts() -> HostCounts {
+    HostCounts {
+        scanned: 0,
+        open: 0,
+        closed: 0,
+        filtered: 0,
+        unknown: 0,
+    }
+}
+
+priv fn elapsed_ms(now_ns: u64, start_ns: u64) -> u64 {
+    if now_ns >= start_ns {
+        (now_ns - start_ns) / 1_000_000u64
+    } else {
+        0
+    }
+}
+
+priv fn is_timeout_error(err: std.sys.IoError) -> bool {
+    match err.kind {
+        std.sys.IoKind.TimedOut => true,
+        std.sys.IoKind.Other { code } => code == std.os.ETIMEDOUT,
+        _ => false,
+    }
+}
+
+priv fn close_poll_quiet(mut poll: std.sys.Poller) needs { std.sys.Poll } {
+    let _ = (try std.sys.Poll.close(mut poll)).is_ok()
+}
+
+priv fn deregister_quiet(mut poll: std.sys.Poller, raw: i32) needs { std.sys.Poll } {
+    let _ = (try std.sys.Poll.deregister(mut poll, raw)).is_ok()
+}
+
+priv fn close_all_active(
+    mut poll: std.sys.Poller,
+    mut timers: std.sys.TimerHeap,
+    mut pool: SlotPool,
+    cap: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    let slot: u64 = 0
+    while slot < cap {
+        if pool.is_active(slot) {
+            let raw = pool.fd(slot)
+            deregister_quiet(mut poll, raw)
+            let fd = std.os.from_raw(raw)
+            std.sys.Net.close_quiet(move fd)
+            timers.set(slot, .None)
+            pool.release(slot)
+        }
+        slot += 1
+    }
+}
+
+priv fn cleanup_engine(
+    mut poll: std.sys.Poller,
+    mut timers: std.sys.TimerHeap,
+    mut pool: SlotPool,
+    cap: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    close_all_active(mut poll, mut timers, mut pool, cap)
+    close_poll_quiet(mut poll)
+}
+
+/// Runs a non-blocking connect scan using only Net, Poll, and Clock.
+pub fn run_connect(
+    plan: ScanPlan,
+    signal_fd: Option<i32>,
+    on_event: (ConnectEvent) -> () fails E,
+) -> ConnectOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ConnectError, E } {
+    let ScanPlan { targets, ports, options } = plan
+    let host_count = targets.len()
+    let port_count = ports.len()
+    let requested_cap = if options.concurrency < 1 { 1u64 } else { options.concurrency }
+    let configured_cap = if requested_cap > std.sys.TIMER_SLOTS {
+        std.sys.TIMER_SLOTS
+    } else {
+        requested_cap
+    }
+    let timeout_ns = std.u64.saturating_mul(options.timeout_ms, 1_000_000u64)
+    let tries = if options.tries < 1 { 1u8 } else { options.tries }
+    let total_probes = std.u64.saturating_mul(host_count, port_count)
+    let start_ns = std.sys.Clock.now()
+
+    let state = ScanState.new(host_count, port_count, start_ns)
+    let pool = SlotPool.new(configured_cap)
+    let bucket = TokenBucket.new(options.rate_pps, start_ns)
+    let bc = BackpressureController.new(configured_cap)
+    let timers = std.sys.TimerHeap.new()
+    let iter = ProbeIter.new(host_count, port_count)
+    let pending = Vec.new<Probe>()
+    let ready = Vec.with_capacity<std.sys.PollEvent>(64)
+    let host_counts = Vec.filled(host_count, zero_counts())
+    let host_done = Vec.filled(host_count, false)
+
+    let poll: std.sys.Poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { .. } => fail ConnectError {
+            code: "io_error",
+            message: "failed to open poller",
+        },
+    }
+    errdefer cleanup_engine(mut poll, mut timers, mut pool, configured_cap)
+
+    let signal_token = std.sys.Token { raw: SIGNAL_TOKEN_RAW }
+    let signal_registered = false
+    if signal_fd is .Some(sfd) {
+        let reg = try std.sys.Poll.register(
+            mut poll,
+            sfd,
+            signal_token,
+            std.sys.Interest.of(.Readable),
+        )
+        match reg {
+            .Ok(_) => {
+                signal_registered = true
+            },
+            .Err(_) => fail ConnectError {
+                code: "io_error",
+                message: "failed to register signal fd",
+            },
+        }
+    }
+
+    if port_count == 0 {
+        let hi: u64 = 0
+        while hi < host_count {
+            let counts = host_counts[hi]
+            on_event(ConnectEvent.HostDone {
+                host_idx: hi,
+                ip: targets[hi].ip,
+                counts: counts,
+                duration_ms: 0u64,
+            })?
+            host_done[hi] = true
+            hi += 1
+        }
+    }
+
+    let backpressure_warned = false
+    let last_progress_ns = start_ns
+    let complete = false
+    let interrupted = false
+
+    while true {
+        if ScanState.total_done(state) >= total_probes {
+            complete = true
+            break
+        }
+
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= last_progress_ns
+            && now_ns - last_progress_ns >= PROGRESS_INTERVAL_NS
+        {
+            let done = ScanState.total_done(state)
+            let open = ScanState.total_open(state)
+            let elapsed = now_ns - start_ns
+            let pps = if elapsed > 0u64 {
+                std.u64.saturating_mul(done, 1_000_000_000u64) / elapsed
+            } else {
+                0u64
+            }
+            on_event(ConnectEvent.Progress {
+                done: done,
+                total: total_probes,
+                open: open,
+                pps: pps,
+            })?
+            last_progress_ns = now_ns
+        }
+
+        let launch_stop = false
+        while !launch_stop && pool.in_flight() < bc.current_cap() {
+            let next_probe: Option<Probe> = match pending.try_pop() {
+                .Some(p) => .Some(p),
+                .None => iter.next(ports),
+            }
+            let probe = match next_probe {
+                .Some(p) => p,
+                .None => break,
+            }
+            if !bucket.try_take(now_ns) {
+                pending.push(probe)
+                break
+            }
+            let ip = targets[probe.host_idx].ip
+            let addr = std.sys.SocketAddr.from_ip(ip, probe.port)
+            let start_res = try std.sys.Net.connect_start(addr)
+            match start_res {
+                .Ok(cs) => {
+                    match move cs {
+                        .Connected { fd } => {
+                            std.sys.Net.close_quiet(move fd)
+                            bc.on_clean_completion()
+                            on_event(ConnectEvent.OpenPort {
+                                host_idx: probe.host_idx,
+                                ip: ip,
+                                port: probe.port,
+                            })?
+                            let host_finished = state.record_open(
+                                probe.host_idx,
+                                probe.port,
+                                now_ns,
+                            )
+                            let c = host_counts[probe.host_idx]
+                            c.scanned += 1
+                            c.open += 1
+                            host_counts[probe.host_idx] = c
+                            if host_finished {
+                                host_done[probe.host_idx] = true
+                                on_event(ConnectEvent.HostDone {
+                                    host_idx: probe.host_idx,
+                                    ip: ip,
+                                    counts: c,
+                                    duration_ms: elapsed_ms(now_ns, start_ns),
+                                })?
+                            }
+                        },
+                        .InProgress { fd } => {
+                            match pool.acquire() {
+                                .Some(slot) => {
+                                    let raw = std.os.into_raw(move fd)
+                                    pool.set_fd(slot, raw)
+                                    pool.set_host_idx(slot, probe.host_idx)
+                                    pool.set_port_idx(slot, probe.port_idx)
+                                    pool.set_port(slot, probe.port)
+                                    pool.set_attempt(slot, probe.attempt)
+                                    let token = std.sys.Token { raw: slot }
+                                    let reg = try std.sys.Poll.register(
+                                        mut poll,
+                                        raw,
+                                        token,
+                                        std.sys.Interest.of(.Writable),
+                                    )
+                                    match reg {
+                                        .Ok(_) => {
+                                            let deadline = std.u64.saturating_add(now_ns, timeout_ns)
+                                            timers.set(slot, .Some(deadline))
+                                        },
+                                        .Err(_) => {
+                                            let raw_fd = std.os.from_raw(raw)
+                                            std.sys.Net.close_quiet(move raw_fd)
+                                            pool.release(slot)
+                                            fail ConnectError {
+                                                code: "io_error",
+                                                message: "failed to register connect fd",
+                                            }
+                                        },
+                                    }
+                                },
+                                .None => {
+                                    std.sys.Net.close_quiet(move fd)
+                                    fail ConnectError {
+                                        code: "io_error",
+                                        message: "slot pool exhausted",
+                                    }
+                                },
+                            }
+                        },
+                    }
+                },
+                .Err(e) => {
+                    let timed_out = is_timeout_error(e)
+                    if timed_out && probe.attempt.to_u64() + 1u64 < tries.to_u64() {
+                        pending.push(Probe {
+                            host_idx: probe.host_idx,
+                            port_idx: probe.port_idx,
+                            port: probe.port,
+                            attempt: probe.attempt + 1u8,
+                        })
+                    } else {
+                        match classify_connect_io(e) {
+                            .Closed => {
+                            bc.on_clean_completion()
+                            let host_finished = state.record_closed(probe.host_idx, now_ns)
+                            let c = host_counts[probe.host_idx]
+                            c.scanned += 1
+                            c.closed += 1
+                            host_counts[probe.host_idx] = c
+                            if host_finished {
+                                host_done[probe.host_idx] = true
+                                on_event(ConnectEvent.HostDone {
+                                    host_idx: probe.host_idx,
+                                    ip: ip,
+                                    counts: c,
+                                    duration_ms: elapsed_ms(now_ns, start_ns),
+                                })?
+                            }
+                        },
+                        .Filtered => {
+                            bc.on_clean_completion()
+                            let host_finished = state.record_filtered(probe.host_idx, now_ns)
+                            let c = host_counts[probe.host_idx]
+                            c.scanned += 1
+                            c.filtered += 1
+                            host_counts[probe.host_idx] = c
+                            if host_finished {
+                                host_done[probe.host_idx] = true
+                                on_event(ConnectEvent.HostDone {
+                                    host_idx: probe.host_idx,
+                                    ip: ip,
+                                    counts: c,
+                                    duration_ms: elapsed_ms(now_ns, start_ns),
+                                })?
+                            }
+                        },
+                        .Backpressure => {
+                            pending.push(probe)
+                            if bc.on_backpressure(now_ns) {
+                                backpressure_warned = true
+                                on_event(ConnectEvent.Warning {
+                                    code: "backpressure",
+                                    message: "connect backpressure: reducing concurrency",
+                                    target: .None,
+                                })?
+                            }
+                            if bc.should_abort(now_ns) {
+                                fail ConnectError {
+                                    code: "backpressure_abort",
+                                    message: "backpressure persisted at concurrency 1",
+                                }
+                            }
+                            launch_stop = true
+                        },
+                        .RetrySyscall => {
+                            pending.push(probe)
+                        },
+                        .Open => {
+                            pending.push(probe)
+                        },
+                        }
+                    }
+                },
+            }
+        }
+
+        if ScanState.total_done(state) >= total_probes {
+            complete = true
+            break
+        }
+
+        let wait_now = std.sys.Clock.now()
+        let since_progress = if wait_now >= last_progress_ns {
+            wait_now - last_progress_ns
+        } else {
+            0u64
+        }
+        let tick_wait = if since_progress >= PROGRESS_INTERVAL_NS {
+            0u64
+        } else {
+            PROGRESS_INTERVAL_NS - since_progress
+        }
+        let wait_timeout = tick_wait
+        let has_pending_probe = !pending.is_empty() || ProbeIter.remaining(iter) > 0
+        if has_pending_probe && pool.in_flight() < bc.current_cap() {
+            if bucket.wait_ns(wait_now) is .Some(token_wait) {
+                if token_wait < wait_timeout {
+                    wait_timeout = token_wait
+                }
+            }
+        }
+
+        let wait_res = try std.sys.Poll.wait_timers(
+            mut poll,
+            mut timers,
+            mut ready,
+            .Some(wait_timeout),
+        )
+        match wait_res {
+            .Ok(_) => (),
+            .Err(_) => fail ConnectError {
+                code: "io_error",
+                message: "poll wait failed",
+            },
+        }
+
+        let interrupted_now = std.sys.Poller.was_interrupted(poll)
+        if !interrupted_now && signal_registered {
+            let ri: u64 = 0
+            while ri < ready.len() {
+                let ev = ready[ri]
+                if ev.token.raw == SIGNAL_TOKEN_RAW {
+                    interrupted_now = true
+                    break
+                }
+                ri += 1
+            }
+        }
+        if interrupted_now {
+            let event_now = std.sys.Clock.now()
+            cleanup_engine(mut poll, mut timers, mut pool, configured_cap)
+            state.finalize_interrupted(event_now)
+            let hi: u64 = 0
+            while hi < host_count {
+                if !host_done[hi] {
+                    let c = host_counts[hi]
+                    let rem = if port_count > c.scanned {
+                        port_count - c.scanned
+                    } else {
+                        0u64
+                    }
+                    c.scanned += rem
+                    c.unknown += rem
+                    host_counts[hi] = c
+                    host_done[hi] = true
+                    on_event(ConnectEvent.HostDone {
+                        host_idx: hi,
+                        ip: targets[hi].ip,
+                        counts: c,
+                        duration_ms: elapsed_ms(event_now, start_ns),
+                    })?
+                }
+                hi += 1
+            }
+            let summary = state.summary()
+            let hosts = state.into_host_results()
+            interrupted = true
+            return ConnectOutcome {
+                hosts: hosts,
+                summary: summary,
+                duration_ms: elapsed_ms(event_now, start_ns),
+                complete: false,
+                interrupted: interrupted,
+                backpressure_warned: backpressure_warned,
+            }
+        }
+
+        let event_now = std.sys.Clock.now()
+        let ei: u64 = 0
+        while ei < ready.len() {
+            let ev = ready[ei]
+            ei += 1
+            if ev.token.timer_slot() is .Some(slot) {
+                if timers.take_fired(slot) {
+                    timers.set(slot, .None)
+                    if pool.is_active(slot) {
+                        let raw = pool.fd(slot)
+                        let host_idx = pool.host_idx(slot)
+                        let port_idx = pool.port_idx(slot)
+                        let port = pool.port(slot)
+                        let attempt = pool.attempt(slot)
+                        deregister_quiet(mut poll, raw)
+                        let fd = std.os.from_raw(raw)
+                        std.sys.Net.close_quiet(move fd)
+                        pool.release(slot)
+                        let retry_next = attempt.to_u64() + 1u64 < tries.to_u64()
+                        if retry_next {
+                            pending.push(Probe {
+                                host_idx: host_idx,
+                                port_idx: port_idx,
+                                port: port,
+                                attempt: attempt + 1u8,
+                            })
+                        } else {
+                            bc.on_clean_completion()
+                            let host_finished = state.record_filtered(host_idx, event_now)
+                            let c = host_counts[host_idx]
+                            c.scanned += 1
+                            c.filtered += 1
+                            host_counts[host_idx] = c
+                            if host_finished {
+                                host_done[host_idx] = true
+                                on_event(ConnectEvent.HostDone {
+                                    host_idx: host_idx,
+                                    ip: targets[host_idx].ip,
+                                    counts: c,
+                                    duration_ms: elapsed_ms(event_now, start_ns),
+                                })?
+                            }
+                        }
+                    }
+                }
+                continue
+            }
+            let slot = ev.token.raw
+            if slot < configured_cap && pool.is_active(slot) {
+                let raw = pool.fd(slot)
+                let host_idx = pool.host_idx(slot)
+                let port_idx = pool.port_idx(slot)
+                let port = pool.port(slot)
+                let attempt = pool.attempt(slot)
+                deregister_quiet(mut poll, raw)
+                timers.set(slot, .None)
+                let fd = std.os.from_raw(raw)
+                let finish_res = try std.sys.Net.connect_finish(fd)
+                std.sys.Net.close_quiet(move fd)
+                pool.release(slot)
+                let ip = targets[host_idx].ip
+                match finish_res {
+                    .Ok(_) => {
+                        bc.on_clean_completion()
+                        on_event(ConnectEvent.OpenPort {
+                            host_idx: host_idx,
+                            ip: ip,
+                            port: port,
+                        })?
+                        let host_finished = state.record_open(host_idx, port, event_now)
+                        let c = host_counts[host_idx]
+                        c.scanned += 1
+                        c.open += 1
+                        host_counts[host_idx] = c
+                        if host_finished {
+                            host_done[host_idx] = true
+                            on_event(ConnectEvent.HostDone {
+                                host_idx: host_idx,
+                                ip: ip,
+                                counts: c,
+                                duration_ms: elapsed_ms(event_now, start_ns),
+                            })?
+                        }
+                    },
+                    .Err(e) => {
+                        let timed_out = is_timeout_error(e)
+                        if timed_out && attempt.to_u64() + 1u64 < tries.to_u64() {
+                            pending.push(Probe {
+                                host_idx: host_idx,
+                                port_idx: port_idx,
+                                port: port,
+                                attempt: attempt + 1u8,
+                            })
+                        } else {
+                            match classify_connect_io(e) {
+                                .Closed => {
+                                    bc.on_clean_completion()
+                                    let host_finished = state.record_closed(host_idx, event_now)
+                                    let c = host_counts[host_idx]
+                                    c.scanned += 1
+                                    c.closed += 1
+                                    host_counts[host_idx] = c
+                                    if host_finished {
+                                        host_done[host_idx] = true
+                                        on_event(ConnectEvent.HostDone {
+                                            host_idx: host_idx,
+                                            ip: ip,
+                                            counts: c,
+                                            duration_ms: elapsed_ms(event_now, start_ns),
+                                        })?
+                                    }
+                                },
+                                .Filtered => {
+                                    bc.on_clean_completion()
+                                    let host_finished = state.record_filtered(host_idx, event_now)
+                                    let c = host_counts[host_idx]
+                                    c.scanned += 1
+                                    c.filtered += 1
+                                    host_counts[host_idx] = c
+                                    if host_finished {
+                                        host_done[host_idx] = true
+                                        on_event(ConnectEvent.HostDone {
+                                            host_idx: host_idx,
+                                            ip: ip,
+                                            counts: c,
+                                            duration_ms: elapsed_ms(event_now, start_ns),
+                                        })?
+                                    }
+                                },
+                                .Backpressure => {
+                                    pending.push(Probe {
+                                        host_idx: host_idx,
+                                        port_idx: port_idx,
+                                        port: port,
+                                        attempt: attempt,
+                                    })
+                                    if bc.on_backpressure(event_now) {
+                                        backpressure_warned = true
+                                        on_event(ConnectEvent.Warning {
+                                            code: "backpressure",
+                                            message: "connect backpressure: reducing concurrency",
+                                            target: .None,
+                                        })?
+                                    }
+                                    if bc.should_abort(event_now) {
+                                        fail ConnectError {
+                                            code: "backpressure_abort",
+                                            message: "backpressure persisted at concurrency 1",
+                                        }
+                                    }
+                                },
+                                .RetrySyscall => {
+                                    pending.push(Probe {
+                                        host_idx: host_idx,
+                                        port_idx: port_idx,
+                                        port: port,
+                                        attempt: attempt,
+                                    })
+                                },
+                                .Open => {
+                                    pending.push(Probe {
+                                        host_idx: host_idx,
+                                        port_idx: port_idx,
+                                        port: port,
+                                        attempt: attempt,
+                                    })
+                                },
+                            }
+                        }
+                    },
+                }
+            }
+        }
+    }
+
+    cleanup_engine(mut poll, mut timers, mut pool, configured_cap)
+    let end_ns = std.sys.Clock.now()
+    let summary = state.summary()
+    let hosts = state.into_host_results()
+    ConnectOutcome {
+        hosts: hosts,
+        summary: summary,
+        duration_ms: elapsed_ms(end_ns, start_ns),
+        complete: complete,
+        interrupted: interrupted,
+        backpressure_warned: backpressure_warned,
+    }
+}
+
+priv layer Net.Faults(fail_first: u64, code: i32): std.sys.Net needs { std.sys.Net } {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> =
+        std.sync.Shared.new_mutex<u64>(0u64)
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        let n: u64 = std.sync.Shared.with_mutex<u64, u64>(calls, |mut c: u64| -> u64 {
+            c += 1
+            c
+        })
+        if n <= fail_first {
+            fail std.sys.io_of(code, addr.text())
+        }
+        std.sys.Net.connect_start(addr)?
+    }
+    ..
+}
+
+test "connect scans an immediately connected open port" {
+    provide {
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.SimTapeStore,
+        std.sim.NetEnv,
+    } {
+        std.sim.Env.seed(1u64)
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(18080u16),
+            std.sys.ListenOptions { backlog: 8 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let ip = std.sys.IpAddr.parse("127.0.0.1")?
+        let hostnames: Vec<str> = []
+        let ports: Vec<u16> = [18080u16]
+        let plan = ScanPlan {
+            targets: [ScanTarget {
+                ip: ip,
+                link: "loopback",
+                hostnames: hostnames,
+            }],
+            ports: ports,
+            options: ScanOptions {
+                timeout_ms: 1000,
+                tries: 1,
+                concurrency: 8,
+                rate_pps: 0,
+            },
+        }
+        let events: Vec<ConnectEvent> = Vec.new()
+        let outcome = run_connect(plan, .None, { ev => events.push(ev.clone()) })?
+        assert outcome.complete
+        assert !outcome.interrupted
+        assert !outcome.backpressure_warned
+        assert outcome.duration_ms == 0
+        assert outcome.summary.scanned == 1
+        assert outcome.summary.open == 1
+        assert outcome.summary.closed == 0
+        assert outcome.hosts.len() == 1
+        assert outcome.hosts[0].counts.open == 1
+        assert outcome.hosts[0].open_ports.len() == 1
+        assert outcome.hosts[0].open_ports[0] == 18080
+        let open_events: u64 = 0
+        let host_done_events: u64 = 0
+        for ev in events {
+            match ev {
+                .OpenPort { host_idx, ip: ev_ip, port } => {
+                    assert host_idx == 0
+                    assert ev_ip == ip
+                    assert port == 18080
+                    open_events += 1
+                },
+                .HostDone { host_idx, ip: ev_ip, counts, duration_ms } => {
+                    assert host_idx == 0
+                    assert ev_ip == ip
+                    assert counts.open == 1
+                    assert counts.scanned == 1
+                    assert duration_ms == 0
+                    host_done_events += 1
+                },
+                .Progress { .. } => (),
+                .Warning { .. } => assert false,
+            }
+        }
+        assert open_events == 1
+        assert host_done_events == 1
+        assert std.sim.NetCtrl.open_socket_count() == 2
+        assert std.sim.NetCtrl.live_pollers().len() == 0
+    }
+}
+
+test "connect completes a delayed in-progress open port under SimClock" {
+    provide {
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.SimTapeStore,
+        std.sim.NetEnv,
+    } {
+        std.sim.Env.seed(2u64)
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 50_000_000u64 })
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(18081u16),
+            std.sys.ListenOptions { backlog: 8 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let ip = std.sys.IpAddr.parse("127.0.0.1")?
+        let hostnames: Vec<str> = []
+        let ports: Vec<u16> = [18081u16]
+        let plan = ScanPlan {
+            targets: [ScanTarget {
+                ip: ip,
+                link: "loopback",
+                hostnames: hostnames,
+            }],
+            ports: ports,
+            options: ScanOptions {
+                timeout_ms: 1000,
+                tries: 1,
+                concurrency: 4,
+                rate_pps: 0,
+            },
+        }
+        let events: Vec<ConnectEvent> = Vec.new()
+        let outcome = run_connect(plan, .None, { ev => events.push(ev.clone()) })?
+        assert outcome.complete
+        assert !outcome.interrupted
+        assert outcome.duration_ms == 50
+        assert outcome.summary.scanned == 1
+        assert outcome.summary.open == 1
+        assert outcome.hosts[0].counts.open == 1
+        assert outcome.hosts[0].duration_ms == 50
+        assert outcome.hosts[0].open_ports.len() == 1
+        assert outcome.hosts[0].open_ports[0] == 18081
+        let open_events: u64 = 0
+        let host_done_events: u64 = 0
+        for ev in events {
+            match ev {
+                .OpenPort { host_idx, ip: ev_ip, port } => {
+                    assert host_idx == 0
+                    assert ev_ip == ip
+                    assert port == 18081
+                    open_events += 1
+                },
+                .HostDone { counts, duration_ms, .. } => {
+                    assert counts.open == 1
+                    assert counts.scanned == 1
+                    assert duration_ms == 50
+                    host_done_events += 1
+                },
+                .Progress { .. } => (),
+                .Warning { .. } => assert false,
+            }
+        }
+        assert open_events == 1
+        assert host_done_events == 1
+        assert std.sim.NetCtrl.open_socket_count() == 2
+        assert std.sim.NetCtrl.live_pollers().len() == 0
+    }
+}
+
+test "connect classifies refused ports as closed and closes every client fd" {
+    provide {
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.SimTapeStore,
+        std.sim.NetEnv,
+    } {
+        std.sim.Env.seed(3u64)
+        let ip = std.sys.IpAddr.parse("127.0.0.1")?
+        let hostnames: Vec<str> = []
+        let ports = Vec.with_capacity<u16>(50)
+        let p: u16 = 18100
+        while ports.len() < 50 {
+            ports.push(p)
+            p += 1
+        }
+        let plan = ScanPlan {
+            targets: [ScanTarget {
+                ip: ip,
+                link: "loopback",
+                hostnames: hostnames,
+            }],
+            ports: ports,
+            options: ScanOptions {
+                timeout_ms: 1000,
+                tries: 1,
+                concurrency: 8,
+                rate_pps: 0,
+            },
+        }
+        let events: Vec<ConnectEvent> = Vec.new()
+        let outcome = run_connect(plan, .None, { ev => events.push(ev.clone()) })?
+        assert outcome.complete
+        assert !outcome.interrupted
+        assert outcome.duration_ms == 0
+        assert outcome.summary.scanned == 50
+        assert outcome.summary.open == 0
+        assert outcome.summary.closed == 50
+        assert outcome.summary.filtered == 0
+        assert outcome.summary.unknown == 0
+        assert outcome.hosts.len() == 1
+        assert outcome.hosts[0].counts.closed == 50
+        assert outcome.hosts[0].open_ports.is_empty()
+        let host_done_events: u64 = 0
+        for ev in events {
+            match ev {
+                .OpenPort { .. } => assert false,
+                .HostDone { host_idx, counts, duration_ms, .. } => {
+                    assert host_idx == 0
+                    assert counts.scanned == 50
+                    assert counts.closed == 50
+                    assert duration_ms == 0
+                    host_done_events += 1
+                },
+                .Progress { .. } => (),
+                .Warning { .. } => assert false,
+            }
+        }
+        assert host_done_events == 1
+        assert std.sim.NetCtrl.open_socket_count() == 0
+        assert std.sim.NetCtrl.in_flight_count() == 0
+        assert std.sim.NetCtrl.live_pollers().len() == 0
+    }
+}
+
+test "connect times out filtered ports and retries with tries two" {
+    provide {
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.SimTapeStore,
+        std.sim.NetEnv,
+    } {
+        std.sim.Env.seed(4u64)
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 5_000_000_000u64 })
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(18110u16),
+            std.sys.ListenOptions { backlog: 8 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let ip = std.sys.IpAddr.parse("127.0.0.1")?
+        let hostnames: Vec<str> = []
+        let ports: Vec<u16> = [18110u16]
+        let plan = ScanPlan {
+            targets: [ScanTarget {
+                ip: ip,
+                link: "loopback",
+                hostnames: hostnames,
+            }],
+            ports: ports,
+            options: ScanOptions {
+                timeout_ms: 100,
+                tries: 2,
+                concurrency: 4,
+                rate_pps: 0,
+            },
+        }
+        let events: Vec<ConnectEvent> = Vec.new()
+        let outcome = run_connect(plan, .None, { ev => events.push(ev.clone()) })?
+        assert outcome.complete
+        assert !outcome.interrupted
+        assert outcome.duration_ms == 200
+        assert outcome.summary.scanned == 1
+        assert outcome.summary.open == 0
+        assert outcome.summary.closed == 0
+        assert outcome.summary.filtered == 1
+        assert outcome.summary.unknown == 0
+        assert outcome.hosts[0].counts.filtered == 1
+        assert outcome.hosts[0].duration_ms == 200
+        assert outcome.hosts[0].open_ports.is_empty()
+        let host_done_events: u64 = 0
+        for ev in events {
+            match ev {
+                .OpenPort { .. } => assert false,
+                .HostDone { counts, duration_ms, .. } => {
+                    assert counts.filtered == 1
+                    assert counts.scanned == 1
+                    assert duration_ms == 200
+                    host_done_events += 1
+                },
+                .Progress { .. } => (),
+                .Warning { .. } => assert false,
+            }
+        }
+        assert host_done_events == 1
+        assert std.sim.NetCtrl.open_socket_count() == 1
+        assert std.sim.NetCtrl.live_pollers().len() == 0
+    }
+}
+
+test "connect scans multiple hosts interleaved and reports each host" {
+    provide {
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.SimTapeStore,
+        std.sim.NetEnv,
+    } {
+        std.sim.Env.seed(5u64)
+        let l0 = std.sys.Net.listen(
+            std.sys.SocketAddr.parse_ip("127.0.0.1", 18200u16)?,
+            std.sys.ListenOptions { backlog: 8 },
+        )?
+        defer std.sys.Net.close_quiet(move l0)
+        let l1 = std.sys.Net.listen(
+            std.sys.SocketAddr.parse_ip("127.0.0.2", 18200u16)?,
+            std.sys.ListenOptions { backlog: 8 },
+        )?
+        defer std.sys.Net.close_quiet(move l1)
+        let l2 = std.sys.Net.listen(
+            std.sys.SocketAddr.parse_ip("127.0.0.2", 18201u16)?,
+            std.sys.ListenOptions { backlog: 8 },
+        )?
+        defer std.sys.Net.close_quiet(move l2)
+        let ip0 = std.sys.IpAddr.parse("127.0.0.1")?
+        let ip1 = std.sys.IpAddr.parse("127.0.0.2")?
+        let h0: Vec<str> = []
+        let h1: Vec<str> = []
+        let targets = Vec.with_capacity<ScanTarget>(2)
+        targets.push(ScanTarget {
+            ip: ip0,
+            link: "loopback",
+            hostnames: h0,
+        })
+        targets.push(ScanTarget {
+            ip: ip1,
+            link: "loopback",
+            hostnames: h1,
+        })
+        let ports: Vec<u16> = [18200u16, 18201u16, 18202u16]
+        let plan = ScanPlan {
+            targets: targets,
+            ports: ports,
+            options: ScanOptions {
+                timeout_ms: 1000,
+                tries: 1,
+                concurrency: 8,
+                rate_pps: 0,
+            },
+        }
+        let events: Vec<ConnectEvent> = Vec.new()
+        let outcome = run_connect(plan, .None, { ev => events.push(ev.clone()) })?
+        assert outcome.complete
+        assert !outcome.interrupted
+        assert outcome.summary.scanned == 6
+        assert outcome.summary.open == 3
+        assert outcome.summary.closed == 3
+        assert outcome.summary.filtered == 0
+        assert outcome.summary.unknown == 0
+        assert outcome.hosts.len() == 2
+        assert outcome.hosts[0].counts.open == 1
+        assert outcome.hosts[0].counts.closed == 2
+        assert outcome.hosts[0].open_ports.len() == 1
+        assert outcome.hosts[0].open_ports[0] == 18200
+        assert outcome.hosts[1].counts.open == 2
+        assert outcome.hosts[1].counts.closed == 1
+        assert outcome.hosts[1].open_ports.len() == 2
+        assert outcome.hosts[1].open_ports[0] == 18200
+        assert outcome.hosts[1].open_ports[1] == 18201
+        let open_events: u64 = 0
+        let host_done_events: u64 = 0
+        let done0: bool = false
+        let done1: bool = false
+        for ev in events {
+            match ev {
+                .OpenPort { host_idx, port, .. } => {
+                    if host_idx == 0 {
+                        assert port == 18200
+                    } else {
+                        assert host_idx == 1
+                        assert port == 18200 || port == 18201
+                    }
+                    open_events += 1
+                },
+                .HostDone { host_idx, counts, duration_ms, .. } => {
+                    assert duration_ms == 0
+                    if host_idx == 0 {
+                        assert counts.open == 1
+                        assert counts.closed == 2
+                        assert counts.scanned == 3
+                        done0 = true
+                    } else {
+                        assert host_idx == 1
+                        assert counts.open == 2
+                        assert counts.closed == 1
+                        assert counts.scanned == 3
+                        done1 = true
+                    }
+                    host_done_events += 1
+                },
+                .Progress { .. } => (),
+                .Warning { .. } => assert false,
+            }
+        }
+        assert open_events == 3
+        assert host_done_events == 2
+        assert done0 && done1
+        assert std.sim.NetCtrl.open_socket_count() == 6
+        assert std.sim.NetCtrl.live_pollers().len() == 0
+    }
+}
+
+test "connect injects EMFILE backpressure, halves, recovers, and warns once" {
+    provide {
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.SimTapeStore,
+        std.sim.NetEnv,
+        Net.Faults(1u64, std.os.EMFILE),
+    } {
+        std.sim.Env.seed(6u64)
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 100_000_000u64 })
+        let ip = std.sys.IpAddr.parse("127.0.0.1")?
+        let hostnames: Vec<str> = []
+        let ports = Vec.with_capacity<u16>(200)
+        let p: u16 = 30000
+        while ports.len() < 200 {
+            ports.push(p)
+            p += 1
+        }
+        let plan = ScanPlan {
+            targets: [ScanTarget {
+                ip: ip,
+                link: "loopback",
+                hostnames: hostnames,
+            }],
+            ports: ports,
+            options: ScanOptions {
+                timeout_ms: 1000,
+                tries: 1,
+                concurrency: 2,
+                rate_pps: 0,
+            },
+        }
+        let events: Vec<ConnectEvent> = Vec.new()
+        let outcome = run_connect(plan, .None, { ev => events.push(ev.clone()) })?
+        assert outcome.complete
+        assert !outcome.interrupted
+        assert outcome.backpressure_warned
+        assert outcome.summary.scanned == 200
+        assert outcome.summary.open == 0
+        assert outcome.summary.closed == 200
+        assert outcome.summary.filtered == 0
+        assert outcome.summary.unknown == 0
+        assert outcome.hosts[0].counts.closed == 200
+        assert outcome.duration_ms >= 14000
+        assert outcome.duration_ms <= 17000
+        let warnings: u64 = 0
+        let progress_events: u64 = 0
+        let host_done_events: u64 = 0
+        for ev in events {
+            match ev {
+                .Warning { code, message, target } => {
+                    assert code == "backpressure"
+                    assert !message.is_empty()
+                    assert target.is_none()
+                    warnings += 1
+                },
+                .Progress { done, total, open, .. } => {
+                    assert done <= total
+                    assert total == 200
+                    assert open == 0
+                    progress_events += 1
+                },
+                .HostDone { counts, .. } => {
+                    assert counts.closed == 200
+                    host_done_events += 1
+                },
+                .OpenPort { .. } => assert false,
+            }
+        }
+        assert warnings == 1
+        assert progress_events >= 1
+        assert host_done_events == 1
+        assert std.sim.NetCtrl.open_socket_count() == 0
+        assert std.sim.NetCtrl.live_pollers().len() == 0
+    }
+}
+
+test "connect aborts after persistent EMFILE backpressure at concurrency one" {
+    provide {
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.SimTapeStore,
+        std.sim.NetEnv,
+        Net.Faults(1000u64, std.os.EMFILE),
+    } {
+        std.sim.Env.seed(7u64)
+        let ip = std.sys.IpAddr.parse("127.0.0.1")?
+        let hostnames: Vec<str> = []
+        let ports: Vec<u16> = [31000u16]
+        let plan = ScanPlan {
+            targets: [ScanTarget {
+                ip: ip,
+                link: "loopback",
+                hostnames: hostnames,
+            }],
+            ports: ports,
+            options: ScanOptions {
+                timeout_ms: 1000,
+                tries: 1,
+                concurrency: 1,
+                rate_pps: 0,
+            },
+        }
+        let events: Vec<ConnectEvent> = Vec.new()
+        let code = try {
+            let _ = run_connect(plan, .None, { ev => events.push(ev.clone()) })?
+            "no_error"
+        } catch {
+            ConnectError { code, .. } => code,
+        }
+        assert code == "backpressure_abort"
+        let warnings: u64 = 0
+        for ev in events {
+            match ev {
+                .Warning { code, .. } => {
+                    assert code == "backpressure"
+                    warnings += 1
+                },
+                .Progress { .. } => (),
+                .OpenPort { .. } => assert false,
+                .HostDone { .. } => assert false,
+            }
+        }
+        assert warnings == 1
+        assert std.sim.NetCtrl.open_socket_count() == 0
+        assert std.sim.NetCtrl.live_pollers().len() == 0
+    }
+}
+
+test "connect scans IPv6 loopback open and closed ports" {
+    provide {
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.SimTapeStore,
+        std.sim.NetEnv,
+    } {
+        std.sim.Env.seed(8u64)
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost_v6(18300u16),
+            std.sys.ListenOptions { backlog: 8 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let ip = std.sys.IpAddr.parse("::1")?
+        let hostnames: Vec<str> = []
+        let ports: Vec<u16> = [18300u16, 18301u16]
+        let plan = ScanPlan {
+            targets: [ScanTarget {
+                ip: ip,
+                link: "loopback",
+                hostnames: hostnames,
+            }],
+            ports: ports,
+            options: ScanOptions {
+                timeout_ms: 1000,
+                tries: 1,
+                concurrency: 4,
+                rate_pps: 0,
+            },
+        }
+        let events: Vec<ConnectEvent> = Vec.new()
+        let outcome = run_connect(plan, .None, { ev => events.push(ev.clone()) })?
+        assert outcome.complete
+        assert !outcome.interrupted
+        assert outcome.duration_ms == 0
+        assert outcome.summary.scanned == 2
+        assert outcome.summary.open == 1
+        assert outcome.summary.closed == 1
+        assert outcome.hosts[0].counts.open == 1
+        assert outcome.hosts[0].counts.closed == 1
+        assert outcome.hosts[0].open_ports.len() == 1
+        assert outcome.hosts[0].open_ports[0] == 18300
+        let open_events: u64 = 0
+        let host_done_events: u64 = 0
+        for ev in events {
+            match ev {
+                .OpenPort { host_idx, ip: ev_ip, port } => {
+                    assert host_idx == 0
+                    assert ev_ip == ip
+                    assert port == 18300
+                    open_events += 1
+                },
+                .HostDone { counts, .. } => {
+                    assert counts.open == 1
+                    assert counts.closed == 1
+                    host_done_events += 1
+                },
+                .Progress { .. } => (),
+                .Warning { .. } => assert false,
+            }
+        }
+        assert open_events == 1
+        assert host_done_events == 1
+        assert std.sim.NetCtrl.open_socket_count() == 2
+        assert std.sim.NetCtrl.live_pollers().len() == 0
+    }
+}
+
+test "connect closes client sockets and poller on every exit" {
+    provide {
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.SimTapeStore,
+        std.sim.NetEnv,
+    } {
+        std.sim.Env.seed(9u64)
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(18500u16),
+            std.sys.ListenOptions { backlog: 8 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let ip = std.sys.IpAddr.parse("127.0.0.1")?
+        let hostnames: Vec<str> = []
+        let ports = Vec.with_capacity<u16>(33)
+        ports.push(18500u16)
+        let p: u16 = 18501
+        while ports.len() < 33 {
+            ports.push(p)
+            p += 1
+        }
+        let plan = ScanPlan {
+            targets: [ScanTarget {
+                ip: ip,
+                link: "loopback",
+                hostnames: hostnames,
+            }],
+            ports: ports,
+            options: ScanOptions {
+                timeout_ms: 1000,
+                tries: 1,
+                concurrency: 8,
+                rate_pps: 0,
+            },
+        }
+        let outcome = run_connect(plan, .None, { _ev => () })?
+        assert outcome.complete
+        assert outcome.summary.scanned == 33
+        assert outcome.summary.open == 1
+        assert outcome.summary.closed == 32
+        assert std.sim.NetCtrl.open_socket_count() == 2
+        assert std.sim.NetCtrl.live_pollers().len() == 0
+    }
+}
+
+test "connect interrupt finalizes unknown ports and closes in-flight fds" {
+    provide {
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.SimTapeStore,
+        std.sim.NetEnv,
+    } {
+        std.sim.Env.seed(10u64)
+        let (signal_client, signal_server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move signal_client)
+        defer std.sys.Net.close_quiet(move signal_server)
+        let signal_raw = signal_client.borrow().raw_fd()
+        let msg: [u8; 1] = b"x"
+        let _ = std.sys.Net.send(signal_server, msg)?
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 1_000_000_000u64 })
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(18400u16),
+            std.sys.ListenOptions { backlog: 8 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let ip = std.sys.IpAddr.parse("127.0.0.1")?
+        let hostnames: Vec<str> = []
+        let ports: Vec<u16> = [18400u16, 18401u16]
+        let plan = ScanPlan {
+            targets: [ScanTarget {
+                ip: ip,
+                link: "loopback",
+                hostnames: hostnames,
+            }],
+            ports: ports,
+            options: ScanOptions {
+                timeout_ms: 5000,
+                tries: 1,
+                concurrency: 2,
+                rate_pps: 0,
+            },
+        }
+        let events: Vec<ConnectEvent> = Vec.new()
+        let outcome = run_connect(plan, .Some(signal_raw), { ev => events.push(ev.clone()) })?
+        assert !outcome.complete
+        assert outcome.interrupted
+        assert outcome.duration_ms == 0
+        assert outcome.summary.scanned == 2
+        assert outcome.summary.open == 0
+        assert outcome.summary.closed == 0
+        assert outcome.summary.filtered == 0
+        assert outcome.summary.unknown == 2
+        assert outcome.hosts[0].counts.unknown == 2
+        assert outcome.hosts[0].open_ports.is_empty()
+        let host_done_events: u64 = 0
+        for ev in events {
+            match ev {
+                .HostDone { counts, .. } => {
+                    assert counts.unknown == 2
+                    assert counts.scanned == 2
+                    host_done_events += 1
+                },
+                .OpenPort { .. } => assert false,
+                .Progress { .. } => (),
+                .Warning { .. } => assert false,
+            }
+        }
+        assert host_done_events == 1
+        assert std.sim.NetCtrl.open_socket_count() == 3
+        assert std.sim.NetCtrl.live_pollers().len() == 0
+    }
+}
+
+test "connect retries timeout errors from connect_start with tries two" {
+    provide {
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.SimTapeStore,
+        std.sim.NetEnv,
+        Net.Faults(1u64, std.os.ETIMEDOUT),
+    } {
+        std.sim.Env.seed(12u64)
+        let ip = std.sys.IpAddr.parse("127.0.0.1")?
+        let hostnames: Vec<str> = []
+        let ports: Vec<u16> = [18700u16]
+        let plan = ScanPlan {
+            targets: [ScanTarget {
+                ip: ip,
+                link: "loopback",
+                hostnames: hostnames,
+            }],
+            ports: ports,
+            options: ScanOptions {
+                timeout_ms: 1000,
+                tries: 2,
+                concurrency: 4,
+                rate_pps: 0,
+            },
+        }
+        let events: Vec<ConnectEvent> = Vec.new()
+        let outcome = run_connect(plan, .None, { ev => events.push(ev.clone()) })?
+        assert outcome.complete
+        assert outcome.summary.scanned == 1
+        assert outcome.summary.closed == 1
+        assert outcome.summary.filtered == 0
+        assert outcome.hosts[0].counts.closed == 1
+        let host_done_events: u64 = 0
+        for ev in events {
+            match ev {
+                .HostDone { counts, .. } => {
+                    assert counts.closed == 1
+                    host_done_events += 1
+                },
+                .OpenPort { .. } => assert false,
+                .Progress { .. } => (),
+                .Warning { .. } => assert false,
+            }
+        }
+        assert host_done_events == 1
+        assert std.sim.NetCtrl.open_socket_count() == 0
+        assert std.sim.NetCtrl.live_pollers().len() == 0
+    }
+}
+
+test "connect propagates callback failure and cleans up active fds" {
+    provide {
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.SimTapeStore,
+        std.sim.NetEnv,
+    } {
+        std.sim.Env.seed(11u64)
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 1_000_000_000u64 })
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(18600u16),
+            std.sys.ListenOptions { backlog: 8 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let ip = std.sys.IpAddr.parse("127.0.0.1")?
+        let hostnames: Vec<str> = []
+        let ports: Vec<u16> = [18600u16, 18601u16]
+        let plan = ScanPlan {
+            targets: [ScanTarget {
+                ip: ip,
+                link: "loopback",
+                hostnames: hostnames,
+            }],
+            ports: ports,
+            options: ScanOptions {
+                timeout_ms: 5000,
+                tries: 1,
+                concurrency: 2,
+                rate_pps: 0,
+            },
+        }
+        let events: Vec<ConnectEvent> = Vec.new()
+        let caught = try {
+            let _ = run_connect(plan, .None, { ev => {
+                events.push(ev.clone())
+                fail CallbackFailure { code: 42u64 }
+            } })?
+            0u64
+        } catch {
+            ConnectError { .. } => 1u64,
+            CallbackFailure { code } => code,
+        }
+        assert caught == 42
+        assert events.len() >= 1
+        assert std.sim.NetCtrl.open_socket_count() == 1
+        assert std.sim.NetCtrl.live_pollers().len() == 0
+    }
+}

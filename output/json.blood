@@ -1,0 +1,769 @@
+namespace bloodscan.output
+
+/// One warning or error entry in JSON and NDJSON output.
+@derive(std.Eq)
+pub struct DiagnosticEntry {
+    pub code: str,
+    pub message: str,
+    pub target: Option<str>,
+}
+
+/// Effective scan options embedded in `scan_start` events.
+@derive(std.Eq)
+pub struct JsonOptionsView {
+    pub ports: str,
+    pub timeout_ms: u64,
+    pub tries: u8,
+    pub concurrency: u64,
+    pub rate_pps: u64,
+    pub exclude: Vec<str>,
+    pub all_addresses: bool,
+}
+
+/// One resolved host view in JSON scan reports and NDJSON `scan_start` events.
+@derive(std.Eq)
+pub struct JsonHostView {
+    pub ip: str,
+    pub family: str,
+    pub link: str,
+    pub hostnames: Vec<str>,
+    pub open_ports: Vec<u16>,
+    pub counts: bloodscan.scan.HostCounts,
+    pub duration_ms: u64,
+}
+
+/// Complete `--json` scan document model.
+@derive(std.Eq)
+pub struct JsonScanReport {
+    pub version: str,
+    pub engine: str,
+    pub requested_mode: str,
+    pub started_at: str,
+    pub duration_ms: u64,
+    pub targets: Vec<str>,
+    pub options: JsonOptionsView,
+    pub hosts: Vec<JsonHostView>,
+    pub summary: bloodscan.scan.HostCounts,
+    pub warnings: Vec<DiagnosticEntry>,
+    pub errors: Vec<DiagnosticEntry>,
+    pub complete: bool,
+    pub truncated: bool,
+}
+
+/// Removes ANSI escape sequences and ASCII control bytes (`< 0x20` and DEL
+/// `0x7f`) from text destined for machine-readable output.
+pub fn sanitize_text(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == 0x1b {
+            i += 1
+            if i < n {
+                let next = s.byte(i)
+                if next == '[' {
+                    i += 1
+                    while i < n {
+                        let c = s.byte(i)
+                        if c >= 0x40 && c <= 0x7e {
+                            i += 1
+                            break
+                        }
+                        if c < 0x20 || c > 0x7e {
+                            break
+                        }
+                        i += 1
+                    }
+                } else if next == ']' {
+                    i += 1
+                    while i < n {
+                        let c = s.byte(i)
+                        if c == 0x07 {
+                            i += 1
+                            break
+                        }
+                        if c == 0x1b && i + 1 < n && s.byte(i + 1) == '\\' {
+                            i += 2
+                            break
+                        }
+                        i += 1
+                    }
+                } else if next >= 0x20 && next <= 0x2f {
+                    i += 1
+                    while i < n {
+                        let c = s.byte(i)
+                        if c >= 0x30 && c <= 0x7e {
+                            i += 1
+                            break
+                        }
+                        if c < 0x20 || c > 0x2f {
+                            break
+                        }
+                        i += 1
+                    }
+                } else {
+                    i += 1
+                }
+            }
+        } else if b < 0x20 || b == 0x7f {
+            i += 1
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn push_json_string(mut out: std.bytes.Bytes, raw: str) {
+    let clean = sanitize_text(raw)
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < clean.len() {
+        let b = clean.byte(i)
+        if b == '"' {
+            out.push_byte('\\')
+            out.push_byte('"')
+        } else if b == '\\' {
+            out.push_byte('\\')
+            out.push_byte('\\')
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte('"')
+}
+
+priv fn push_json_bool(mut out: std.bytes.Bytes, value: bool) {
+    if value {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+priv fn push_key(mut out: std.bytes.Bytes, key: str) {
+    out.push_byte('"')
+    out.push_str(key)
+    out.push_str("\":")
+}
+
+priv fn push_string_array(mut out: std.bytes.Bytes, xs: [str]) {
+    out.push_byte('[')
+    let i: u64 = 0
+    while i < xs.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        push_json_string(mut out, xs[i])
+        i += 1
+    }
+    out.push_byte(']')
+}
+
+priv fn push_port_array(mut out: std.bytes.Bytes, ports: [u16]) {
+    let sorted = ports.to_vec()
+    sorted.sort()
+    out.push_byte('[')
+    let i: u64 = 0
+    while i < sorted.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_u64(sorted[i].to_u64())
+        i += 1
+    }
+    out.push_byte(']')
+}
+
+priv fn push_counts(mut out: std.bytes.Bytes, c: bloodscan.scan.HostCounts) {
+    out.push_byte('{')
+    push_key(mut out, "scanned")
+    out.push_u64(c.scanned)
+    out.push_byte(',')
+    push_key(mut out, "open")
+    out.push_u64(c.open)
+    out.push_byte(',')
+    push_key(mut out, "closed")
+    out.push_u64(c.closed)
+    out.push_byte(',')
+    push_key(mut out, "filtered")
+    out.push_u64(c.filtered)
+    out.push_byte(',')
+    push_key(mut out, "unknown")
+    out.push_u64(c.unknown)
+    out.push_byte('}')
+}
+
+priv fn push_summary(
+    mut out: std.bytes.Bytes,
+    host_count: u64,
+    c: bloodscan.scan.HostCounts,
+) {
+    out.push_byte('{')
+    push_key(mut out, "hosts")
+    out.push_u64(host_count)
+    out.push_byte(',')
+    push_key(mut out, "ports_scanned")
+    out.push_u64(c.scanned)
+    out.push_byte(',')
+    push_key(mut out, "open")
+    out.push_u64(c.open)
+    out.push_byte(',')
+    push_key(mut out, "closed")
+    out.push_u64(c.closed)
+    out.push_byte(',')
+    push_key(mut out, "filtered")
+    out.push_u64(c.filtered)
+    out.push_byte(',')
+    push_key(mut out, "unknown")
+    out.push_u64(c.unknown)
+    out.push_byte('}')
+}
+
+priv fn push_options(mut out: std.bytes.Bytes, o: JsonOptionsView) {
+    out.push_byte('{')
+    push_key(mut out, "ports")
+    push_json_string(mut out, o.ports)
+    out.push_byte(',')
+    push_key(mut out, "timeout_ms")
+    out.push_u64(o.timeout_ms)
+    out.push_byte(',')
+    push_key(mut out, "tries")
+    out.push_u64(o.tries.to_u64())
+    out.push_byte(',')
+    push_key(mut out, "concurrency")
+    out.push_u64(o.concurrency)
+    out.push_byte(',')
+    push_key(mut out, "rate_pps")
+    out.push_u64(o.rate_pps)
+    out.push_byte(',')
+    push_key(mut out, "exclude")
+    push_string_array(mut out, o.exclude)
+    out.push_byte(',')
+    push_key(mut out, "all_addresses")
+    push_json_bool(mut out, o.all_addresses)
+    out.push_byte('}')
+}
+
+priv fn push_host_start(mut out: std.bytes.Bytes, h: JsonHostView) {
+    out.push_byte('{')
+    push_key(mut out, "ip")
+    push_json_string(mut out, h.ip)
+    out.push_byte(',')
+    push_key(mut out, "family")
+    push_json_string(mut out, h.family)
+    out.push_byte(',')
+    push_key(mut out, "link")
+    push_json_string(mut out, h.link)
+    out.push_byte(',')
+    push_key(mut out, "hostnames")
+    push_string_array(mut out, h.hostnames)
+    out.push_byte('}')
+}
+
+priv fn push_host_full(mut out: std.bytes.Bytes, h: JsonHostView) {
+    out.push_byte('{')
+    push_key(mut out, "ip")
+    push_json_string(mut out, h.ip)
+    out.push_byte(',')
+    push_key(mut out, "family")
+    push_json_string(mut out, h.family)
+    out.push_byte(',')
+    push_key(mut out, "link")
+    push_json_string(mut out, h.link)
+    out.push_byte(',')
+    push_key(mut out, "hostnames")
+    push_string_array(mut out, h.hostnames)
+    out.push_byte(',')
+    push_key(mut out, "open_ports")
+    push_port_array(mut out, h.open_ports)
+    out.push_byte(',')
+    push_key(mut out, "counts")
+    push_counts(mut out, h.counts)
+    out.push_byte(',')
+    push_key(mut out, "duration_ms")
+    out.push_u64(h.duration_ms)
+    out.push_byte('}')
+}
+
+priv fn push_diagnostic(mut out: std.bytes.Bytes, d: DiagnosticEntry) {
+    push_key(mut out, "code")
+    push_json_string(mut out, d.code)
+    out.push_byte(',')
+    push_key(mut out, "message")
+    push_json_string(mut out, d.message)
+    out.push_byte(',')
+    push_key(mut out, "target")
+    if d.target is .Some(target) {
+        push_json_string(mut out, target)
+    } else {
+        out.push_str("null")
+    }
+}
+
+priv fn push_diagnostic_array(mut out: std.bytes.Bytes, xs: [DiagnosticEntry]) {
+    out.push_byte('[')
+    let i: u64 = 0
+    while i < xs.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_byte('{')
+        push_diagnostic(mut out, xs[i])
+        out.push_byte('}')
+        i += 1
+    }
+    out.push_byte(']')
+}
+
+priv fn ndjson_event_prefix(mut out: std.bytes.Bytes, event_type: str) {
+    out.push_str("{\"schema_version\":1,\"kind\":\"bloodscan.event\",\"type\":")
+    push_json_string(mut out, event_type)
+}
+
+/// Encodes a complete scan report as a single-line JSON document ending in `\n`.
+pub fn encode_scan_json(r: JsonScanReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"schema_version\":1,\"kind\":\"bloodscan.scan\",\"tool\":{\"name\":\"bloodscan\",\"version\":")
+    push_json_string(mut out, r.version)
+    out.push_str("},\"engine\":")
+    push_json_string(mut out, r.engine)
+    out.push_str(",\"requested_mode\":")
+    push_json_string(mut out, r.requested_mode)
+    out.push_str(",\"started_at\":")
+    push_json_string(mut out, r.started_at)
+    out.push_str(",\"duration_ms\":")
+    out.push_u64(r.duration_ms)
+    out.push_str(",\"targets\":")
+    push_string_array(mut out, r.targets)
+    out.push_str(",\"options\":")
+    push_options(mut out, r.options)
+    out.push_str(",\"hosts\":[")
+    let host_i: u64 = 0
+    while host_i < r.hosts.len() {
+        if host_i > 0 {
+            out.push_byte(',')
+        }
+        push_host_full(mut out, r.hosts[host_i])
+        host_i += 1
+    }
+    out.push_str("],\"summary\":")
+    push_summary(mut out, r.hosts.len(), r.summary)
+    out.push_str(",\"warnings\":")
+    push_diagnostic_array(mut out, r.warnings)
+    out.push_str(",\"errors\":")
+    push_diagnostic_array(mut out, r.errors)
+    out.push_str(",\"complete\":")
+    push_json_bool(mut out, r.complete)
+    out.push_str(",\"truncated\":")
+    push_json_bool(mut out, r.truncated)
+    out.push_str("}\n")
+    out.to_str() ?? ""
+}
+
+/// Encodes the self-contained NDJSON `scan_start` event.
+pub fn encode_ndjson_scan_start(
+    version: str,
+    engine: str,
+    requested_mode: str,
+    started_at: str,
+    targets: [str],
+    hosts: [JsonHostView],
+    options: JsonOptionsView,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(384)
+    ndjson_event_prefix(mut out, "scan_start")
+    out.push_str(",\"tool\":{\"name\":\"bloodscan\",\"version\":")
+    push_json_string(mut out, version)
+    out.push_str("},\"engine\":")
+    push_json_string(mut out, engine)
+    out.push_str(",\"requested_mode\":")
+    push_json_string(mut out, requested_mode)
+    out.push_str(",\"started_at\":")
+    push_json_string(mut out, started_at)
+    out.push_str(",\"targets\":")
+    push_string_array(mut out, targets)
+    out.push_str(",\"hosts\":[")
+    let i: u64 = 0
+    while i < hosts.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        push_host_start(mut out, hosts[i])
+        i += 1
+    }
+    out.push_str("],\"options\":")
+    push_options(mut out, options)
+    out.push_str("}\n")
+    out.to_str() ?? ""
+}
+
+/// Encodes an NDJSON `warning` event.
+pub fn encode_ndjson_warning(w: DiagnosticEntry) -> str {
+    let out = std.bytes.Bytes.with_capacity(192)
+    ndjson_event_prefix(mut out, "warning")
+    out.push_byte(',')
+    push_diagnostic(mut out, w)
+    out.push_str("}\n")
+    out.to_str() ?? ""
+}
+
+/// Encodes an NDJSON `error` event.
+pub fn encode_ndjson_error(e: DiagnosticEntry) -> str {
+    let out = std.bytes.Bytes.with_capacity(192)
+    ndjson_event_prefix(mut out, "error")
+    out.push_byte(',')
+    push_diagnostic(mut out, e)
+    out.push_str("}\n")
+    out.to_str() ?? ""
+}
+
+/// Encodes an NDJSON `open_port` event.
+pub fn encode_ndjson_open_port(ip: str, port: u16) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    ndjson_event_prefix(mut out, "open_port")
+    out.push_str(",\"ip\":")
+    push_json_string(mut out, ip)
+    out.push_str(",\"port\":")
+    out.push_u64(port.to_u64())
+    out.push_str(",\"state\":\"open\"}\n")
+    out.to_str() ?? ""
+}
+
+/// Encodes an NDJSON `progress` event.
+pub fn encode_ndjson_progress(done: u64, total: u64, open: u64, pps: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(160)
+    ndjson_event_prefix(mut out, "progress")
+    out.push_str(",\"done\":")
+    out.push_u64(done)
+    out.push_str(",\"total\":")
+    out.push_u64(total)
+    out.push_str(",\"open\":")
+    out.push_u64(open)
+    out.push_str(",\"pps\":")
+    out.push_u64(pps)
+    out.push_str("}\n")
+    out.to_str() ?? ""
+}
+
+/// Encodes an NDJSON `host_done` event.
+pub fn encode_ndjson_host_done(
+    ip: str,
+    duration_ms: u64,
+    counts: bloodscan.scan.HostCounts,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(224)
+    ndjson_event_prefix(mut out, "host_done")
+    out.push_str(",\"ip\":")
+    push_json_string(mut out, ip)
+    out.push_str(",\"duration_ms\":")
+    out.push_u64(duration_ms)
+    out.push_str(",\"counts\":")
+    push_counts(mut out, counts)
+    out.push_str("}\n")
+    out.to_str() ?? ""
+}
+
+/// Encodes the terminal NDJSON `scan_end` event.
+pub fn encode_ndjson_scan_end(
+    duration_ms: u64,
+    host_count: u64,
+    summary: bloodscan.scan.HostCounts,
+    complete: bool,
+    interrupted: bool,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    ndjson_event_prefix(mut out, "scan_end")
+    out.push_str(",\"duration_ms\":")
+    out.push_u64(duration_ms)
+    out.push_str(",\"summary\":")
+    push_summary(mut out, host_count, summary)
+    out.push_str(",\"complete\":")
+    push_json_bool(mut out, complete)
+    out.push_str(",\"interrupted\":")
+    push_json_bool(mut out, interrupted)
+    out.push_str("}\n")
+    out.to_str() ?? ""
+}
+
+priv fn sample_options() -> JsonOptionsView {
+    JsonOptionsView {
+        ports: "1-65535",
+        timeout_ms: 1000,
+        tries: 1,
+        concurrency: 4096,
+        rate_pps: 0,
+        exclude: [],
+        all_addresses: false,
+    }
+}
+
+priv fn sample_host() -> JsonHostView {
+    JsonHostView {
+        ip: "127.0.0.1",
+        family: "ipv4",
+        link: "loopback",
+        hostnames: [],
+        open_ports: [80, 22],
+        counts: bloodscan.scan.HostCounts {
+            scanned: 65535,
+            open: 2,
+            closed: 65533,
+            filtered: 0,
+            unknown: 0,
+        },
+        duration_ms: 1100,
+    }
+}
+
+test "sanitize text strips ansi escapes and control bytes" {
+    let input = "safe"
+    input.push(std.text.from_scalar(27))
+    input.push("[1;32mOpen")
+    input.push(std.text.from_scalar(27))
+    input.push("[0m")
+    input.push("\n\t")
+    input.push(std.text.from_scalar(127))
+    input.push(" tail")
+    assert sanitize_text(input) == "safeOpen tail"
+    assert sanitize_text("plain text") == "plain text"
+    assert sanitize_text("a\\b\"c") == "a\\b\"c"
+}
+
+test "encode scan json matches schema and parses" {
+    let report = JsonScanReport {
+        version: "0.1.0",
+        engine: "connect",
+        requested_mode: "auto",
+        started_at: "2026-12-30T12:00:00Z",
+        duration_ms: 1234,
+        targets: ["127.0.0.1", "box.htb"],
+        options: sample_options(),
+        hosts: [sample_host()],
+        summary: bloodscan.scan.HostCounts {
+            scanned: 65535,
+            open: 2,
+            closed: 65533,
+            filtered: 0,
+            unknown: 0,
+        },
+        warnings: [],
+        errors: [],
+        complete: true,
+        truncated: false,
+    }
+    let json = encode_scan_json(report)
+    let expected = r#"{"schema_version":1,"kind":"bloodscan.scan","tool":{"name":"bloodscan","version":"0.1.0"},"engine":"connect","requested_mode":"auto","started_at":"2026-12-30T12:00:00Z","duration_ms":1234,"targets":["127.0.0.1","box.htb"],"options":{"ports":"1-65535","timeout_ms":1000,"tries":1,"concurrency":4096,"rate_pps":0,"exclude":[],"all_addresses":false},"hosts":[{"ip":"127.0.0.1","family":"ipv4","link":"loopback","hostnames":[],"open_ports":[22,80],"counts":{"scanned":65535,"open":2,"closed":65533,"filtered":0,"unknown":0},"duration_ms":1100}],"summary":{"hosts":1,"ports_scanned":65535,"open":2,"closed":65533,"filtered":0,"unknown":0},"warnings":[],"errors":[],"complete":true,"truncated":false}"#
+    assert json.len() == expected.len() + 1
+    assert json.starts_with(expected)
+    assert json.ends_with("\n")
+
+    let cursor = std.json.Cursor.new(json)
+    assert cursor.field("schema_version").as_u64()? == 1
+    assert cursor.field("kind").as_str()? == "bloodscan.scan"
+    assert cursor.field("tool").field("name").as_str()? == "bloodscan"
+    assert cursor.field("tool").field("version").as_str()? == "0.1.0"
+    assert cursor.field("engine").as_str()? == "connect"
+    assert cursor.field("requested_mode").as_str()? == "auto"
+    assert cursor.field("started_at").as_str()? == "2026-12-30T12:00:00Z"
+    assert cursor.field("duration_ms").as_u64()? == 1234
+    assert cursor.field("targets").index(1).as_str()? == "box.htb"
+    assert cursor.field("options").field("ports").as_str()? == "1-65535"
+    assert cursor.field("options").field("timeout_ms").as_u64()? == 1000
+    assert cursor.field("options").field("tries").as_u64()? == 1
+    assert cursor.field("options").field("concurrency").as_u64()? == 4096
+    assert cursor.field("options").field("rate_pps").as_u64()? == 0
+    assert cursor.field("options").field("all_addresses").as_bool()? == false
+    assert cursor.field("hosts").index(0).field("ip").as_str()? == "127.0.0.1"
+    assert cursor.field("hosts").index(0).field("family").as_str()? == "ipv4"
+    assert cursor.field("hosts").index(0).field("link").as_str()? == "loopback"
+    assert cursor.field("hosts").index(0).field("open_ports").index(1).as_u64()? == 80
+    assert cursor.field("hosts").index(0).field("counts").field("open").as_u64()? == 2
+    assert cursor.field("hosts").index(0).field("duration_ms").as_u64()? == 1100
+    assert cursor.field("summary").field("hosts").as_u64()? == 1
+    assert cursor.field("summary").field("ports_scanned").as_u64()? == 65535
+    assert cursor.field("summary").field("open").as_u64()? == 2
+    assert cursor.field("complete").as_bool()? == true
+    assert cursor.field("truncated").as_bool()? == false
+}
+
+test "encode scan json includes diagnostics and escapes strings" {
+    let evil = "bad"
+    evil.push("\"")
+    evil.push("\\")
+    evil.push(std.text.from_scalar(27))
+    evil.push("[31mred\n")
+    evil.push(std.text.from_scalar(127))
+    let report = JsonScanReport {
+        version: "0.1.0",
+        engine: "connect",
+        requested_mode: "connect",
+        started_at: "2026-12-30T12:00:00Z",
+        duration_ms: 10,
+        targets: [evil.clone()],
+        options: sample_options(),
+        hosts: [],
+        summary: bloodscan.scan.HostCounts {
+            scanned: 0,
+            open: 0,
+            closed: 0,
+            filtered: 0,
+            unknown: 0,
+        },
+        warnings: [DiagnosticEntry {
+            code: "nmap_missing",
+            message: "nmap not found",
+            target: .None,
+        }],
+        errors: [DiagnosticEntry {
+            code: "resolve_failed",
+            message: "cannot resolve",
+            target: .Some(evil),
+        }],
+        complete: false,
+        truncated: false,
+    }
+    let json = encode_scan_json(report)
+    let cursor = std.json.Cursor.new(json)
+    assert cursor.field("targets").index(0).as_str()? == "bad\"\\red"
+    cursor.field("warnings").index(0).field("target").as_null()?
+    assert cursor.field("errors").index(0).field("target").as_str()? == "bad\"\\red"
+    assert cursor.field("complete").as_bool()? == false
+    assert cursor.field("summary").field("hosts").as_u64()? == 0
+}
+
+test "encode ndjson scan start matches schema and parses" {
+    let hosts = [sample_host()]
+    let options = JsonOptionsView {
+        ports: "1-65535",
+        timeout_ms: 1000,
+        tries: 1,
+        concurrency: 10000,
+        rate_pps: 10000,
+        exclude: [],
+        all_addresses: false,
+    }
+    let line = encode_ndjson_scan_start(
+        "0.1.0",
+        "syn",
+        "auto",
+        "2026-12-30T12:00:00Z",
+        ["10.10.11.5"],
+        hosts,
+        options,
+    )
+    let expected = r#"{"schema_version":1,"kind":"bloodscan.event","type":"scan_start","tool":{"name":"bloodscan","version":"0.1.0"},"engine":"syn","requested_mode":"auto","started_at":"2026-12-30T12:00:00Z","targets":["10.10.11.5"],"hosts":[{"ip":"127.0.0.1","family":"ipv4","link":"loopback","hostnames":[]}],"options":{"ports":"1-65535","timeout_ms":1000,"tries":1,"concurrency":10000,"rate_pps":10000,"exclude":[],"all_addresses":false}}"#
+    assert line.len() == expected.len() + 1
+    assert line.starts_with(expected)
+    assert line.ends_with("\n")
+
+    let cursor = std.json.Cursor.new(line)
+    assert cursor.field("schema_version").as_u64()? == 1
+    assert cursor.field("kind").as_str()? == "bloodscan.event"
+    assert cursor.field("type").as_str()? == "scan_start"
+    assert cursor.field("tool").field("version").as_str()? == "0.1.0"
+    assert cursor.field("engine").as_str()? == "syn"
+    assert cursor.field("targets").index(0).as_str()? == "10.10.11.5"
+    assert cursor.field("hosts").index(0).field("ip").as_str()? == "127.0.0.1"
+    assert cursor.field("hosts").index(0).field("link").as_str()? == "loopback"
+    assert cursor.field("options").field("concurrency").as_u64()? == 10000
+}
+
+test "encode ndjson warning and error parse" {
+    let warning = encode_ndjson_warning(DiagnosticEntry {
+        code: "conntrack_pressure",
+        message: "scan may use 80% of nf_conntrack_max (65536)",
+        target: .None,
+    })
+    assert warning.ends_with("\n")
+    let wc = std.json.Cursor.new(warning)
+    assert wc.field("schema_version").as_u64()? == 1
+    assert wc.field("kind").as_str()? == "bloodscan.event"
+    assert wc.field("type").as_str()? == "warning"
+    assert wc.field("code").as_str()? == "conntrack_pressure"
+    assert wc.field("message").as_str()? == "scan may use 80% of nf_conntrack_max (65536)"
+    wc.field("target").as_null()?
+
+    let error = encode_ndjson_error(DiagnosticEntry {
+        code: "resolve_failed",
+        message: "cannot resolve box.htb",
+        target: .Some("box.htb"),
+    })
+    assert error.ends_with("\n")
+    let ec = std.json.Cursor.new(error)
+    assert ec.field("schema_version").as_u64()? == 1
+    assert ec.field("kind").as_str()? == "bloodscan.event"
+    assert ec.field("type").as_str()? == "error"
+    assert ec.field("code").as_str()? == "resolve_failed"
+    assert ec.field("target").as_str()? == "box.htb"
+}
+
+test "encode ndjson open port progress host done and scan end parse" {
+    let open_line = encode_ndjson_open_port("10.10.11.5", 22)
+    let expected_open = r#"{"schema_version":1,"kind":"bloodscan.event","type":"open_port","ip":"10.10.11.5","port":22,"state":"open"}"#
+    assert open_line.len() == expected_open.len() + 1
+    assert open_line.starts_with(expected_open)
+    assert open_line.ends_with("\n")
+    let oc = std.json.Cursor.new(open_line)
+    assert oc.field("schema_version").as_u64()? == 1
+    assert oc.field("kind").as_str()? == "bloodscan.event"
+    assert oc.field("type").as_str()? == "open_port"
+    assert oc.field("ip").as_str()? == "10.10.11.5"
+    assert oc.field("port").as_u64()? == 22
+    assert oc.field("state").as_str()? == "open"
+
+    let progress = encode_ndjson_progress(32768, 65535, 1, 9980)
+    let expected_progress = r#"{"schema_version":1,"kind":"bloodscan.event","type":"progress","done":32768,"total":65535,"open":1,"pps":9980}"#
+    assert progress.len() == expected_progress.len() + 1
+    assert progress.starts_with(expected_progress)
+    assert progress.ends_with("\n")
+    let pc = std.json.Cursor.new(progress)
+    assert pc.field("schema_version").as_u64()? == 1
+    assert pc.field("type").as_str()? == "progress"
+    assert pc.field("done").as_u64()? == 32768
+    assert pc.field("total").as_u64()? == 65535
+    assert pc.field("open").as_u64()? == 1
+    assert pc.field("pps").as_u64()? == 9980
+
+    let counts = bloodscan.scan.HostCounts {
+        scanned: 65535,
+        open: 1,
+        closed: 65534,
+        filtered: 0,
+        unknown: 0,
+    }
+    let host_done = encode_ndjson_host_done("10.10.11.5", 7410, counts)
+    let expected_host = r#"{"schema_version":1,"kind":"bloodscan.event","type":"host_done","ip":"10.10.11.5","duration_ms":7410,"counts":{"scanned":65535,"open":1,"closed":65534,"filtered":0,"unknown":0}}"#
+    assert host_done.len() == expected_host.len() + 1
+    assert host_done.starts_with(expected_host)
+    assert host_done.ends_with("\n")
+    let hc = std.json.Cursor.new(host_done)
+    assert hc.field("schema_version").as_u64()? == 1
+    assert hc.field("type").as_str()? == "host_done"
+    assert hc.field("ip").as_str()? == "10.10.11.5"
+    assert hc.field("duration_ms").as_u64()? == 7410
+    assert hc.field("counts").field("scanned").as_u64()? == 65535
+    assert hc.field("counts").field("open").as_u64()? == 1
+    assert hc.field("counts").field("closed").as_u64()? == 65534
+    assert hc.field("counts").field("filtered").as_u64()? == 0
+    assert hc.field("counts").field("unknown").as_u64()? == 0
+
+    let scan_end = encode_ndjson_scan_end(7415, 1, counts, true, false)
+    let expected_end = r#"{"schema_version":1,"kind":"bloodscan.event","type":"scan_end","duration_ms":7415,"summary":{"hosts":1,"ports_scanned":65535,"open":1,"closed":65534,"filtered":0,"unknown":0},"complete":true,"interrupted":false}"#
+    assert scan_end.len() == expected_end.len() + 1
+    assert scan_end.starts_with(expected_end)
+    assert scan_end.ends_with("\n")
+    let sc = std.json.Cursor.new(scan_end)
+    assert sc.field("schema_version").as_u64()? == 1
+    assert sc.field("kind").as_str()? == "bloodscan.event"
+    assert sc.field("type").as_str()? == "scan_end"
+    assert sc.field("duration_ms").as_u64()? == 7415
+    assert sc.field("summary").field("hosts").as_u64()? == 1
+    assert sc.field("summary").field("ports_scanned").as_u64()? == 65535
+    assert sc.field("summary").field("open").as_u64()? == 1
+    assert sc.field("complete").as_bool()? == true
+    assert sc.field("interrupted").as_bool()? == false
+}

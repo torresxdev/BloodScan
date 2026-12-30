@@ -80,6 +80,36 @@ All 4 feasibility checks passed well ahead of the `≤ 1.15×` threshold (`0.487
 
 ---
 
-## Stage 1 — v0.1 Connect Engine
+## Stage 1 — v0.1 Connect Engine (2026-12-30)
 
-*Pending implementation.*
+Full `bloodscan` v0.1 Host-pure connect binary (`blood build bloodscan.main -o bloodscan`,
+`1,114,848` bytes / `1,088.7 KiB`, stripped, `libc`-only, `105/105` unit + `SimNet` tests passing).
+
+### Speed & Lightness (`B1`, `B2`, `B3`, `D1`, `D2` vs local baseline `baseline 2.4.1`)
+
+Measured with `bench/microbench.c` (`posix_spawn` + `CLOCK_MONOTONIC_RAW` +
+`wait4`/`ru_maxrss`), interleaved ABBA, proper accepting fixture listeners on
+`127.0.0.1` (`19201–19205`), stdout/stderr redirected to `/dev/null`, accuracy
+verified 100 % before timing.
+
+| Scenario | Tool / Config | Median | Min | Max / p95 | Peak RSS (`ru_maxrss`) | Binary Size | Accuracy | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| B1 floor | `/usr/bin/true` (30 runs) | `0.285 ms` | — | p95 `0.325 ms` | — | — | — | timer floor |
+| B1 1-port | `bloodscan` v0.1 (`-p 19201 --json --no-banner --no-progress`, 30 runs) | **`0.557 ms`** | — | p95 `0.707 ms` | **`2,984 KiB`** | **`1,088.7 KiB`** | 100 % | **1.76× faster, < 5 ms target met** |
+| B1 1-port | baseline `2.4.1` (`-p 19201 -g -t 500`, 30 runs) | `0.980 ms` | — | p95 `1.212 ms` | `5,382 KiB` | `4,388.4 KiB` | 100 % | baseline |
+| B3 1,000p | `bloodscan` v0.1 (`-p 19001-20000 --json`, ABBA × 10) | **`15.00 ms`** | — | — | **`2,900 KiB`** | `1,088.7 KiB` | 100 % | **5.73× faster, 27.8× less RSS** |
+| B3 1,000p | baseline `2.4.1` (`-r 19001-20000 -g -b 4096 -t 1000`, ABBA × 10) | `86.01 ms` | — | — | `80,694 KiB` | `4,388.4 KiB` | 100 % | baseline |
+| B2 65k (`T0`) | `bloodscan` v0.1 (defaults `auto=4096, t=1000`, ABBA × 6) | **`1,206.7 ms`** | `1,192.9 ms` | max `1,249.4 ms` | **`2,986 KiB`** | `1,088.7 KiB` | 100 % | **2.05× faster (`0.489×`), 105.9× less RSS** |
+| B2 65k (`T0`) | baseline `2.4.1` (`-g -b 4096 -t 1000 --ulimit 5000`, ABBA × 6) | `2,468.7 ms` | `2,429.9 ms` | max `2,782.2 ms` | `316,308 KiB` | `4,388.4 KiB` | 100 % | baseline |
+
+### Functional, Rootless Netns & Stress Checks (v0.1)
+
+| Check | Result |
+| --- | --- |
+| `blood check` + `blood test` | **PASS** (`105/105` passing, including `SimNet` + `MemFs` + `@budget(max_heap_allocs: 0)`) |
+| `./tests/netns.sh smoke ./bloodscan` | **PASS** (`S1` all-closed v4/v6, `S2` sparse open v4/v6, `S4` 100 filtered via `nftables DROP`, `S5` mixed open/closed/filtered) |
+| `./tests/netns.sh veth-smoke ./bloodscan` | **PASS** (`T1` veth `10.77.0.2`, `3 open / 17 closed`) |
+| `C1` (`ulimit -n 256`, 65,535 ports, `--concurrency 4096`) | **PASS** (`rc=0`, auto-capped to `192`, `concurrency_capped` warning, `65,535` scanned, 0 lost ports, `1,366 ms`) |
+| Broken pipe (`--ndjson \| head -n 2`, `set -o pipefail`) | **PASS** (`rc=0`) |
+
+*(Note: re-benchmark against `baseline 4.0.1` once updated locally using `BASELINE_BIN=/path/to/baseline-4.0.1`.)*

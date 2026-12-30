@@ -1,0 +1,193 @@
+namespace bloodscan.output
+
+/// Minimum interval between rendered progress lines (4 renders per second).
+pub const RENDER_INTERVAL_NS: u64 = 250_000_000
+
+/// Throttled TTY progress line renderer for stderr.
+/// `enabled` is the caller's gate (TTY, not quiet, progress allowed).
+@derive(Copy)
+pub struct ProgressBar {
+    enabled: bool,
+    last_render_ns: Option<u64>,
+    drawn: bool,
+}
+
+/// Creates a progress bar. When `enabled` is false every render and clear is a no-op.
+pub fn ProgressBar.new(enabled: bool) -> ProgressBar {
+    ProgressBar {
+        enabled: enabled,
+        last_render_ns: .None,
+        drawn: false,
+    }
+}
+
+priv fn push_pps(mut out: str, pps: u64) {
+    if pps >= 1_000_000 {
+        let whole = pps / 1_000_000
+        let tenth = (pps % 1_000_000) / 100_000
+        std.text.push_u64(mut out, whole)
+        out.push(".")
+        std.text.push_u64(mut out, tenth)
+        out.push("M pps")
+    } else if pps >= 1000 {
+        let whole = pps / 1000
+        let tenth = (pps % 1000) / 100
+        std.text.push_u64(mut out, whole)
+        out.push(".")
+        std.text.push_u64(mut out, tenth)
+        out.push("k pps")
+    } else {
+        std.text.push_u64(mut out, pps)
+        out.push(" pps")
+    }
+}
+
+/// Formats one progress line, e.g.
+/// `41% 26870/65535 ports · 3 open · 18.4k pps · ETA 2s`.
+pub fn ProgressBar.format_line(
+    done: u64,
+    total: u64,
+    open: u64,
+    pps: u64,
+    eta_secs: Option<u64>,
+) -> str {
+    let pct: u64 = if total == 0 {
+        0
+    } else {
+        let raw = (done * 100) / total
+        if raw > 100 { 100 } else { raw }
+    }
+    let out = ""
+    std.text.push_u64(mut out, pct)
+    out.push("% ")
+    std.text.push_u64(mut out, done)
+    out.push("/")
+    std.text.push_u64(mut out, total)
+    out.push(" ports · ")
+    std.text.push_u64(mut out, open)
+    out.push(" open · ")
+    push_pps(mut out, pps)
+    if eta_secs is .Some(secs) {
+        out.push(" · ETA ")
+        std.text.push_u64(mut out, secs)
+        out.push("s")
+    }
+    out
+}
+
+/// Renders the progress line to stderr at most four times per second.
+/// Silent when disabled; write failures are dropped.
+pub fn ProgressBar.maybe_render(
+    mut pb: ProgressBar,
+    now_ns: u64,
+    done: u64,
+    total: u64,
+    open: u64,
+    pps: u64,
+    eta_secs: Option<u64>,
+) needs { std.sys.Stdio } {
+    if !pb.enabled {
+        return
+    }
+    if pb.last_render_ns is .Some(last) {
+        if now_ns < last || now_ns - last < RENDER_INTERVAL_NS {
+            return
+        }
+    }
+    let line = ProgressBar.format_line(done, total, open, pps, eta_secs)
+    let bytes = std.bytes.Bytes.with_capacity(line.len() + 8)
+    bytes.push_str("\r\x1b[K")
+    bytes.push_str(line)
+    std.sys.Stdio.write_err_bytes(bytes.view_of()) ?? ()
+    pb.last_render_ns = .Some(now_ns)
+    pb.drawn = true
+}
+
+/// Clears the drawn progress line on stderr, writing `\rESC[K` only when a
+/// line was previously drawn so result output never interleaves.
+pub fn ProgressBar.clear(mut pb: ProgressBar) needs { std.sys.Stdio } {
+    if !pb.drawn {
+        return
+    }
+    std.sys.Stdio.write_err_bytes("\r\x1b[K") ?? ()
+    pb.drawn = false
+}
+
+test "progress format line matches expected layout" {
+    assert ProgressBar.format_line(26870, 65535, 3, 18400, .Some(2))
+        == "41% 26870/65535 ports · 3 open · 18.4k pps · ETA 2s"
+    assert ProgressBar.format_line(0, 0, 0, 0, .None)
+        == "0% 0/0 ports · 0 open · 0 pps"
+    assert ProgressBar.format_line(5, 10, 1, 500, .None)
+        == "50% 5/10 ports · 1 open · 500 pps"
+    assert ProgressBar.format_line(100, 100, 2, 1_200_000, .Some(0))
+        == "100% 100/100 ports · 2 open · 1.2M pps · ETA 0s"
+}
+
+test "progress disabled stays silent and clear is noop" {
+    provide { std.sys.Stdio.Capture } {
+        let pb = ProgressBar.new(false)
+        assert !pb.enabled
+        assert !pb.drawn
+        pb.maybe_render(0, 10, 100, 1, 500, .Some(2))
+        pb.clear()
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert !pb.drawn
+    }
+}
+
+test "progress throttles renders to four per second" {
+    provide { std.sys.Stdio.Capture } {
+        let pb = ProgressBar.new(true)
+        assert pb.enabled
+        pb.maybe_render(0, 10, 100, 1, 500, .Some(2))
+        assert pb.drawn
+        let first = std.sys.Stdio.Capture.stderr_text()?
+        assert first.contains("10% 10/100 ports · 1 open · 500 pps · ETA 2s")
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+
+        pb.maybe_render(100_000_000, 20, 100, 1, 500, .Some(2))
+        assert std.sys.Stdio.Capture.stderr_text()? == first
+
+        pb.maybe_render(249_999_999, 30, 100, 1, 500, .Some(2))
+        assert std.sys.Stdio.Capture.stderr_text()? == first
+
+        pb.maybe_render(250_000_000, 41, 100, 3, 18400, .Some(2))
+        let second = std.sys.Stdio.Capture.stderr_text()?
+        assert second.len() > first.len()
+        assert second.ends_with("41% 41/100 ports · 3 open · 18.4k pps · ETA 2s")
+
+        pb.maybe_render(500_000_000, 50, 100, 4, 20000, .Some(1))
+        let third = std.sys.Stdio.Capture.stderr_text()?
+        assert third.ends_with("50% 50/100 ports · 4 open · 20.0k pps · ETA 1s")
+    }
+}
+
+test "progress clear writes reset only after a render" {
+    provide { std.sys.Stdio.Capture } {
+        let pb = ProgressBar.new(true)
+        pb.clear()
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+        pb.maybe_render(0, 26870, 65535, 3, 18400, .Some(2))
+        assert pb.drawn
+        assert std.sys.Stdio.Capture.stderr_text()?
+            .ends_with("41% 26870/65535 ports · 3 open · 18.4k pps · ETA 2s")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        pb.clear()
+        assert std.sys.Stdio.Capture.stderr_text()? == "\r\x1b[K"
+        assert !pb.drawn
+
+        std.sys.Stdio.Capture.clear_stderr()
+        pb.clear()
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+        pb.maybe_render(250_000_000, 50, 100, 1, 500, .None)
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.write_out("Open 10.10.11.5:22\n")?
+        pb.clear()
+        assert std.sys.Stdio.Capture.stdout_text()? == "Open 10.10.11.5:22\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "\r\x1b[K"
+    }
+}

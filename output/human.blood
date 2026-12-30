@@ -1,0 +1,134 @@
+namespace bloodscan.output
+
+/// Formats an IPv4 or IPv6 address and port for human-readable output.
+/// IPv6 literals are enclosed in brackets.
+pub fn format_ip_port(ip: std.sys.IpAddr, port: u16) -> str {
+    let out = ""
+    match std.sys.IpAddr.family(ip) {
+        .V4 => {
+            out.push(ip.text())
+            out.push(":")
+        },
+        .V6 => {
+            out.push("[")
+            out.push(ip.text())
+            out.push("]:")
+        },
+    }
+    std.text.push_u64(mut out, port.to_u64())
+    out
+}
+
+/// Formats one human `Open <ip>:<port>` line. When `use_color` is true the
+/// `Open` prefix is bold green and the address stays plain.
+pub fn format_open_line(ip: std.sys.IpAddr, port: u16, use_color: bool) -> str {
+    let out = ""
+    if use_color {
+        out.push("\x1b[1;32mOpen\x1b[0m ")
+    } else {
+        out.push("Open ")
+    }
+    out.push(format_ip_port(ip, port))
+    out.push("\n")
+    out
+}
+
+/// Formats a millisecond duration as seconds with two decimal places.
+pub fn format_duration_secs(duration_ms: u64) -> str {
+    let hundredths: u64 = duration_ms / 10 + if duration_ms % 10 >= 5 { 1 } else { 0 }
+    let whole = hundredths / 100
+    let frac = hundredths % 100
+    let out = ""
+    std.text.push_u64(mut out, whole)
+    out.push(".")
+    if frac < 10 {
+        out.push("0")
+    }
+    std.text.push_u64(mut out, frac)
+    out.push(" s")
+    out
+}
+
+/// Formats the per-host `#` summary line defined by docs/schema.md section 5.
+pub fn format_host_summary(
+    ip: std.sys.IpAddr,
+    counts: bloodscan.scan.HostCounts,
+    duration_ms: u64,
+    engine: str,
+    interrupted: bool,
+) -> str {
+    let out = "# "
+    out.push(ip.text())
+    out.push(": ")
+    std.text.push_u64(mut out, counts.open)
+    out.push(" open, ")
+    std.text.push_u64(mut out, counts.closed)
+    out.push(" closed, ")
+    std.text.push_u64(mut out, counts.filtered)
+    out.push(" filtered, ")
+    std.text.push_u64(mut out, counts.unknown)
+    out.push(" unknown (")
+    out.push(format_duration_secs(duration_ms))
+    out.push(", ")
+    out.push(engine)
+    out.push(")")
+    if interrupted {
+        out.push(" [interrupted]")
+    }
+    out.push("\n")
+    out
+}
+
+test "format ip and port brackets ipv6 literals" {
+    let v4 = std.sys.IpAddr.parse("10.10.11.5")?
+    let v6 = std.sys.IpAddr.parse("dead:beef::1")?
+    assert format_ip_port(v4, 22) == "10.10.11.5:22"
+    assert format_ip_port(v6, 443) == "[dead:beef::1]:443"
+}
+
+test "format open line plain and colored" {
+    let v4 = std.sys.IpAddr.parse("10.10.11.5")?
+    let v6 = std.sys.IpAddr.parse("dead:beef::1")?
+    assert format_open_line(v4, 22, false) == "Open 10.10.11.5:22\n"
+    assert format_open_line(v6, 443, false) == "Open [dead:beef::1]:443\n"
+
+    let colored = format_open_line(v4, 22, true)
+    assert colored.starts_with("\x1b[1;32mOpen\x1b[0m ")
+    assert colored.ends_with(" 10.10.11.5:22\n")
+    assert colored.contains("10.10.11.5:22")
+}
+
+test "format duration seconds rounds to two decimals" {
+    assert format_duration_secs(0) == "0.00 s"
+    assert format_duration_secs(5) == "0.01 s"
+    assert format_duration_secs(14) == "0.01 s"
+    assert format_duration_secs(15) == "0.02 s"
+    assert format_duration_secs(1420) == "1.42 s"
+    assert format_duration_secs(2100) == "2.10 s"
+    assert format_duration_secs(1234) == "1.23 s"
+}
+
+test "format host summary matches schema" {
+    let v4 = std.sys.IpAddr.parse("10.10.11.5")?
+    let v6 = std.sys.IpAddr.parse("dead:beef::1")?
+    let counts = bloodscan.scan.HostCounts {
+        scanned: 65535,
+        open: 2,
+        closed: 65533,
+        filtered: 0,
+        unknown: 0,
+    }
+    assert format_host_summary(v4, counts, 1420, "connect", false)
+        == "# 10.10.11.5: 2 open, 65533 closed, 0 filtered, 0 unknown (1.42 s, connect)\n"
+    assert format_host_summary(v4, counts, 1420, "syn", true)
+        == "# 10.10.11.5: 2 open, 65533 closed, 0 filtered, 0 unknown (1.42 s, syn) [interrupted]\n"
+    let v6_counts = bloodscan.scan.HostCounts {
+        scanned: 65535,
+        open: 1,
+        closed: 65534,
+        filtered: 0,
+        unknown: 0,
+    }
+    assert format_host_summary(v6, v6_counts, 2100, "connect", false)
+        == "# dead:beef::1: 1 open, 65534 closed, 0 filtered, 0 unknown (2.10 s, connect)\n"
+}
