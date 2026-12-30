@@ -1,292 +1,417 @@
 # BloodScan — Implementation Plan
 
-Related: [test-plan.md](test-plan.md), [ai-integration-plan.md](ai-integration-plan.md),
+Related: [schema.md](schema.md), [test-plan.md](test-plan.md),
+[ai-integration-plan.md](ai-integration-plan.md),
 [future-ideas.md](future-ideas.md).
 
 BloodScan is a fast TCP port scanner written in Blood, Linux-first, with an
-unprivileged connect engine and a raw SYN engine, a CLI that prints results
-to the terminal (with an optional `-o/--output FILE` flag), and Nmap handoff
-for service detection. No TUI, database, native service
-detection, nuclei, or scripting engine in v1.
+unprivileged connect engine and a stateless raw SYN engine, a CLI that streams
+results to the terminal (with an optional `-o/--output FILE` flag), and Nmap
+handoff for service detection. No TUI, database, full adaptive timing, UDP
+scanning, host discovery, native service detection, nuclei, MCP, or scripting
+engine in v1.
 
-## 1. Goals
+## 1. Mission: Measurably Better Than the Reference Baseline
 
-- Correctly classify TCP ports (open, closed, filtered) against a test matrix
-  that matches reference tools.
-- Beat the reference baseline scanner's port-discovery phase on a defined, reproducible
-  benchmark (65,535 TCP ports, same host, kernel, NIC and limits), comparing
-  like-for-like engines (connect vs connect, SYN vs SYN).
+The objective is not parity — it is to **beat the pinned reference baseline
+scanner** on the things users feel: wall time on real networks (filtered
+ports, VPNs), correctness, footprint, and machine-friendly output. Every claim
+below is a **target to validate** under [test-plan.md](test-plan.md), never a
+marketing assumption.
+
+| Area | Baseline behavior (published medians / observed design) | BloodScan v1 target |
+| --- | --- | --- |
+| All-filtered host, 65,535 ports, **defaults** | ~22.6 s (connect and SYN; timeout-bound) | SYN **≤ 3 s** on Ethernet/LAN (stateless, 65k in-flight); connect **≤ 17 s** (auto concurrency with `ulimit -n ≥ 4160`) |
+| Same machine, 65,535 ports, connect | ~2.1 s | ≤ 2.0 s with lower variance |
+| Same machine, 65,535 ports, SYN | ~1.8 s | ≤ 1.0 s |
+| VPN / `tun0` (CTF labs) | Ethernet-oriented raw path; no link-aware pacing | SYN works on `tun0`/`lo`/Ethernet; link-aware default rate; 100 % accuracy at 2 % loss with `--tries 2` |
+| fd / ephemeral exhaustion | user must tune ulimit/batch; errors can surface mid-scan | auto concurrency cap + backpressure halving; **never loses or misclassifies a port** |
+| Closed vs filtered visibility | open-only by default | per-state counts (`open`/`closed`/`filtered`/`unknown`) in every output mode |
+| Footprint | async runtime, multi-MB static binary | ≤ 50 % of baseline binary size, < 5 ms startup, lower peak RSS |
+| Machine output | file-oriented JSON/CSV/XML | streaming NDJSON + JSON contract with stable exit codes ([schema.md](schema.md)) |
+| Feedback on long scans | minimal | TTY progress line (rate, ETA, open count) on stderr |
+
+If a target is missed, the benchmark report says so honestly and the plan is
+adjusted; no target is dropped silently.
+
+## 2. Goals
+
+- Correctly classify TCP ports (open, closed, filtered) against fixture ground
+  truth; correctness is a hard gate for every benchmark.
+- Hit the targets in Section 1 on the reproducible protocol of
+  [test-plan.md](test-plan.md), comparing like-for-like engines (connect vs
+  connect, SYN vs SYN) for both defaults and tuned runs.
 - Keep the fast-discovery-then-service-detection workflow: hand open ports to
-  `nmap` (with user arguments after `--`) for service detection. `--no-nmap`
-  skips the handoff for pure discovery.
-- Keep the hot path allocation-free and batch syscalls; no GC, no runtime
-  dependency beyond libc/Clang.
-- Be safe by default: explicit targets only, conservative default rate,
-  no setuid, clear capability diagnostics, documented authorization
-  requirements.
-- Ship a single static-ish native binary (`bloodscan`) with table, JSON and
-  NDJSON output.
+  `nmap` (with user arguments after `--`) in human mode. `--no-nmap`, `--quiet`,
+  `--json`, and `--ndjson` skip handoff.
+- Allocation-free hot path, batched syscalls, no GC, no runtime dependency
+  beyond libc/Clang.
+- Safe by default: explicit targets only, target caps, link-aware rate
+  defaults, no setuid, capability dropped right after raw socket setup, clear
+  diagnostics, documented authorization requirements.
+- Single native binary (`bloodscan`) with human, JSON and NDJSON output
+  conforming to [schema.md](schema.md).
 
-## 2. Non-Goals (v1)
+## 3. Non-Goals (v1)
 
+- Full adaptive timing (`--adaptive` RTT/RTO estimation), UDP scanning,
+  ICMP/ARP host discovery, randomized scan order (`--scan-order`/`--seed`),
+  stdin target lists (`-`), `--host-port`, `--closed`, TOML config files,
+  SOCKS5 proxy.
 - Native service/version detection, OS fingerprinting, NSE-compatible engine,
-  nuclei templates, custom scripting engine, TUI, MCP, database/session
-  store. These are post-v1 ideas only (see Section 9).
+  nuclei templates, scripting engine, TUI, MCP server, AI assistant,
+  database/session store (see [future-ideas.md](future-ideas.md) and
+  [ai-integration-plan.md](ai-integration-plan.md)).
 - Exploitation, brute force, or vulnerability checks.
-- Wi-Fi, BLE, or other non-IP transports.
-- Scanning without explicit authorization.
+- Non-IP transports. Scanning without explicit authorization.
 
-## 3. Constraints and Decisions
+## 4. Constraints and Decisions
 
 | Topic | Decision |
 | --- | --- |
 | Language | Blood `0.0.26`, pinned in `package.blood` (`toolchain: "0.0.26"`) |
-| Platform | Linux x86-64 first; keep portable seams for macOS later |
-| Native engine | C shim only for kernel interfaces (`AF_PACKET`, rings, BPF); packet codec and state machine in Blood |
-| Privileges | `CAP_NET_RAW` for SYN scan; never setuid; connect scan needs no privileges |
-| Service detection | Nmap handoff: after discovery run `nmap -Pn -p <open ports> <target>` plus args after `--`; `--no-nmap` skips handoff; native probes/nuclei/scripting are post-v1 |
-| Output | Terminal-first: human table (TTY), JSON/NDJSON; `-o/--output FILE` writes results to a file; stable schema from v0.1 |
-| Tooling | `blood check`, `blood test`, `blood lint` gates; benchmark scripts in `bench/` |
+| Platform | Linux x86-64 first; portable `std.sys.*` seams for macOS later |
+| Connect engine | Host-pure: `std.sys.Net` + `std.sys.Poll` + `std.sys.TimerHeap` + `std.sys.Clock`; no `std.os.Libc` anywhere in Stage 1, so the engine runs deterministically under `std.sim.NetEnv` |
+| Kernel limits & link type | Read via `std.sys.Fs` from `/proc` and `/sys` (Host-pure, `MemFs`-testable): `/proc/self/limits`, `/proc/sys/net/ipv4/ip_local_port_range`, `/proc/net/route`, `/proc/net/ipv6_route`, `/sys/class/net/<if>/type` |
+| SYN engine | Stage 2a: raw **L3** sockets (`AF_INET`/`SOCK_RAW` + `IP_HDRINCL`) via a small C shim — kernel does routing/ARP, works on Ethernet, `tun0`, and `lo`. Stage 2b: optional `AF_PACKET` fast path for Ethernet only if benchmarks justify it |
+| SYN state | Stateless SipHash cookies (Section 6); per-port state in packed arrays; no per-probe heap allocation |
+| Privileges | `CAP_NET_RAW` for SYN, verified by an actual socket probe; capability dropped immediately after socket setup (Stage 2a); never setuid; default `--mode auto` works unprivileged |
+| Service detection | Nmap handoff in human mode only, argv built with `std.sys.command` + `std.sys.arg` (never a shell); structured output never spawns Nmap |
+| Output | stdout = results only; stderr = banner/progress/warnings/errors; `-o FILE` tees exact result bytes; contract in [schema.md](schema.md) |
+| Top ports | `top100`/`top1000` from a clean-room, permissively licensed source with provenance recorded in `ports.blood` docs; **no data copied from GPL/NPSL-licensed scanner databases** |
+| Tooling | `blood check`/`test`/`lint` gates in CI from Stage 1; `@budget(max_heap_allocs: 0)` test wrappers; `bench/` harness |
 
-## 4. Architecture
+## 5. Architecture
 
-```
-main.blood                 entry point, wiring
-cli.blood                  argument parsing, usage, exit codes
-targets.blood              IPv4/CIDR/host expansion, exclusions
-ports.blood                port expressions and top-port tables
+```text
+main.blood                 entry, Host wiring, signals/SIGPIPE, limits, link detection
+cli.blood                  @derive(cli.Command) parsing, usage, exit codes
+targets.blood              literals, IPv4 CIDR, exclusions, DNS, address selection, caps
+ports.blood                port expressions, default 1-65535, top100/top1000 tables
+sysinfo.blood              /proc + /sys parsers: nofile, ephemeral range, routes, link type, conntrack
 scan/
-  plan.blood               ScanPlan, ScanEvent, Shared types
-  connect.blood            epoll/poll connect engine (no FFI)
-  syn.blood                raw SYN engine (FFI, Linux)
-  state.blood              compact per-port state tables (bitmaps)
+  plan.blood               ScanPlan, ScanOptions, ScanEvent, probe iterator (Section 7)
+  classify.blood           pure errno/packet -> state classifier
+  connect.blood            std.sys.Net + std.sys.Poll + TimerHeap engine (SimNet-testable)
+  syn.blood                stateless SYN engine (cookies, retransmit, validation)
+  state.blood              packed per-port states, dense in-flight slots
+  limiter.blood            allocation-free token bucket + backpressure controller
 net/
-  packet.blood             Ethernet/IPv4/TCP encode/decode
+  packet.blood             IPv4/TCP/ICMP encode/decode (+ Ethernet for Stage 2b)
   checksum.blood           IPv4/TCP checksums
-  af_packet.blood          bindings to csrc/ shim
+  cookie.blood             SipHash SYN cookie encode/validate
+  raw_sock.blood           extern service bindings to csrc/
 output/
-  table.blood              human-readable tables
-  json.blood               JSON/NDJSON writers
-  file.blood               -o/--output FILE writer
-  report.blood             summaries and stats
+  human.blood              streaming "Open ip:port" lines + per-host summary
+  json.blood               JSON/NDJSON writers (schema.md)
+  file.blood               -o FILE tee writer
+  progress.blood           TTY-only progress line on stderr
+  nmap.blood               Nmap argv builder, range compression, handoff
 csrc/
-  af_packet.c/.h           socket setup, TX/RX rings or sendmmsg/recvmmsg, BPF attach
+  raw_sock.c/.h            raw L3 TX/RX, source-IP lookup, BPF attach, sendmmsg, cap drop (2a); AF_PACKET (2b)
 ui/
-  banner.blood             optional TTY-only ASCII banner (assets/ variants)
-assets/banner*.ans/.txt    BloodScan wordmark (mono / truecolor / 16-color)
-tests/                     integration fixtures, netns scripts
-bench/                     benchmark harness + recorded results
+  banner.blood             TTY-only banner (embedded consts, width/color detection)
+assets/                    banner source files (89 cols)
+tests/                     rootless netns fixtures (unshare), integration tests
+bench/                     benchmark harness and results
+.github/workflows/         CI: check/test/lint + rootless netns job
 ```
 
 Shared abstractions:
 
-- `ScanPlan`: ordered targets x ports, resolved interface/source address.
-- `Scanner`: consumes a plan, emits `ScanEvent` (`PortOpen`, `PortClosed`,
-  `PortFiltered`, `Progress`, `Done`).
-- Engines are selectable (`--mode auto|connect|syn`); `auto` uses SYN when
-  `CAP_NET_RAW` is available and falls back to connect otherwise.
-- All network state is local to the engine; results stream to output sinks.
+- `ScanPlan`: resolved, deduplicated, cap-checked hosts × ports, effective
+  options (concurrency, rate, timeout, tries), and per-host link type.
+- `Scanner`: consumes a `ScanPlan`, emits `ScanEvent` (`PortOpen`,
+  `PortClosed`, `PortFiltered`, `Warning`, `HostDone`, `Progress`, `Done`).
+  Connect mode needs only `{ std.sys.Net, std.sys.Poll, std.sys.Clock }`.
+- `--mode auto` (default) selects once globally: `syn` when `CAP_NET_RAW` is
+  available and all hosts are IPv4, else `connect`; the actual `engine` is
+  always reported.
 
-## 5. Stages
+## 6. Stateless SYN Cookie Scheme
+
+- Per scan: random `SipKey` from `std.crypto.SipKey.random()` (requires
+  `std.sys.Random` at the SYN engine boundary; accepts an injected fixed
+  `SipKey` in tests for deterministic vectors). *Security note:* Blood's
+  `std.crypto` is pre-alpha and unaudited; this is acceptable here strictly
+  for ephemeral per-scan anti-spoof probe cookies (never persistent secrets).
+- Source-port block: `B = tries` consecutive ports (`--tries <= 8`) chosen at
+  random **outside** `ip_local_port_range` and above 1023 with
+  `base <= 65535 - tries + 1` (guarantees `base + tries - 1 <= 65535`, no `u16`
+  overflow; e.g. within `61000–65535` on default kernels), skipping ports with
+  listening sockets in `/proc/net/tcp{,6}`.
+- Attempt `k` (`0 <= k < tries`) uses `src_port = base + k`.
+- `iss = trunc_u32(SipKey.hash13(key, src_ip || dst_ip || dst_port || src_port))`.
+- Validation is **O(1), one hash per packet**:
+  - SYN-ACK / RST+ACK: `k = reply.dst_port - base` must be `< tries`;
+    `reply.ack - 1 == iss(src_ip, reply.src_ip, reply.src_port, reply.dst_port)`.
+  - ICMP destination-unreachable: validate the quoted inner TCP header
+    (`seq == iss`, ports in block).
+- The destination IP is part of the hash, so multi-host scans never collide;
+  validation never relies on MAC addresses.
+- Kernel RST on our unsolicited SYN-ACKs is expected and benign: it tears down
+  the target's half-open connection.
+
+## 7. Scheduling Model
+
+- **Probe order**: port-major, host-interleaved — for each port in ascending
+  order, one probe per host. Load per host is `concurrency / hosts`, which
+  avoids hammering one target and spreads per-host rate limits.
+- **In-flight pool**: one global pool bounded by effective `--concurrency`;
+  `HostDone` is emitted when all of a host's ports are concluded.
+- **Pacing**: token bucket at effective `--rate` (`0` = unbounded, still capped
+  by concurrency).
+- **Backpressure controller** (connect): on `EMFILE`/`ENFILE`/`EADDRNOTAVAIL`/
+  `ENOBUFS`/`EAGAIN`, requeue the port, halve the in-flight cap (min 1), emit
+  `backpressure` once, and recover additively (+1 per 100 clean completions)
+  up to the configured cap. If the cap stays at 1 and errors persist for 5 s,
+  abort with exit 1. Ports are never lost or misclassified.
+- **Defaults** (exact formulas in [schema.md](schema.md#3-effective-limits-and-defaults)):
+  ports `1-65535`, `--concurrency auto`, `--rate auto` (link-aware),
+  `--timeout 1000`, `--tries 1`.
+
+## 8. Stages
 
 ### Stage 0 — Bootstrap (done)
 
-- `blood new BloodScan --name bloodscan`.
-- Pin toolchain `0.0.26`; verify `blood check`, `blood test`, `blood lint`,
-  `blood build`.
-- Write `README.md` and this plan; initialize git history.
+- `blood new`, toolchain pinned to `0.0.26`, gates verified, docs and banner
+  assets written, initial commit pushed (`b62bc5e`).
 
-Acceptance: scaffold builds and tests pass; repository has a clean initial
-commit.
+### Stage 0.5 — Feasibility spike (1–2 days, throwaway code)
 
-### Stage 1 — v0.1 Connect engine (no FFI)
+Validate the assumptions the whole plan depends on before building it:
 
-Tasks:
+1. Minimal connect scanner (~100 lines) with `std.sys.Net.connect_start` +
+   `std.sys.Poll.wait_timers`, 65,535 ports on loopback, measured against the
+   baseline.
+2. `std.sim.NetEnv`: confirm `SimNet` can force refusals, timeouts and delays
+   for `connect_start`.
+3. FFI: `blood build` compiles and links a trivial `csrc/*.c` function through
+   an `extern service`, with and without the capability set via `setcap`.
+4. Measure the cost of `Poll.wait` returning at most `POLL_BATCH = 64` events.
 
-1. CLI: `bloodscan <target...> -p <ports> [--mode connect] [--json]
-   [--ndjson] [-o|--output FILE] [--timeout MS] [--concurrency N]
-   [--rate PPS] [--exclude LIST] [--no-nmap]`.
-   Exit codes: 0 = completed, 1 = runtime error, 2 = usage error.
-   Default output goes to the terminal; `-o/--output FILE` writes the same
-   result output to a file.
-2. Target parsing: IPv4 and IPv6 literals, CIDR, comma lists, exclusions;
-   hostname resolution (std DNS if available, otherwise resolve before scan).
-3. Port parsing: `80`, `1-1024`, comma lists, `top100`/`top1000` static
-   tables; validation errors reported with the offending token.
-4. Scanner: non-blocking connects via `std.os.tcp_connect_start` +
-   `tcp_connect_finish`, epoll/poll loop, bounded in-flight, timeout and
-   retry rules; one source of truth for state transitions.
-5. Output: TTY table, JSON, NDJSON; stream results as they complete;
-   `-o/--output FILE` mirrors the result output to a file without changing
-   the default terminal behavior.
-6. Tests: parser unit/property tests; CIDR expansion; local fixture servers
-   on loopback; timeout/filtered simulation; no root required.
-7. Benchmark: `bench/compare_baseline.sh` (requires a pinned baseline binary), protocol in
-   `bench/README.md`; record baseline in `BENCHMARKS.md`.
+Go / no-go:
 
-Acceptance:
+- Spike `≤ 1.15×` baseline wall time on loopback → **go** directly to Stage 1
+  with `std.sys.Poll`.
+- Spike `1.15×–1.5×` baseline → **profile first** before Stage 1; if the
+  64-event batch is the bottleneck, add a narrow `PollBackend` seam (Live =
+  `std.os.EpollSys` with `EpollEvents512`, Sim = `SimPoll`) and record the
+  decision in this plan.
+- Spike `> 1.5×` baseline → **no-go**; rethink the connect engine architecture
+  before starting Stage 1.
 
-- Scanning `127.0.0.1` over all 65,535 ports completes and matches a Python
-  reference scanner used in tests.
-- Open/closed/filtered classification correct on the fixture matrix.
-- `blood check`, `blood lint`, `blood test` clean; release build produces
-  `bloodscan`.
-- Baseline numbers against the reference scanner recorded with hardware/kernel notes.
-
-### Stage 2 — v0.2 Raw SYN engine (Linux FFI)
+### Stage 1 — v0.1 Connect engine (Host-pure)
 
 Tasks:
 
-1. C shim in `csrc/af_packet.c`:
-   - `AF_PACKET`/`SOCK_RAW` socket, bind to interface, capability check.
-   - TX: `sendmmsg` batches; RX: `PACKET_RX_RING` (TPACKET_V3) or
-     `recvmmsg`, non-blocking.
-   - BPF filter for inbound TCP responses (SYN-ACK, RST) and ICMP.
-   - Interface index/MAC lookup.
-   - C ABI exported to Blood; errors mapped to typed Blood failures.
-2. Blood codec: Ethernet/IPv4/TCP headers, IPv4 + TCP checksums (test
-   vectors and property tests), TCP flags, options.
-3. State machine: compact bitmaps per port (unscanned, in-flight, open,
-   closed, filtered, retry); source-port mapping; timeout/retransmit
-   scheduler; token-bucket rate limiter and batch TX loop.
-4. Kernel interference handling: netns/veth test harness, suppress local
-   RST collisions via BPF/firewall rules, document requirements.
-5. Privileges and fallback: detect `CAP_NET_RAW`, clear error, `--mode auto`
-   falls back to connect; no setuid.
-6. Tests: golden packets, checksum vectors, truncated/malformed parser fuzz
-   cases, netns integration, load/race tests.
-7. Benchmark: pps and full 65k scans on localhost and LAN vs the reference baseline;
-   record methodology and numbers.
+0. **Contract**: [schema.md](schema.md) is the source of truth; golden tests
+   for human/JSON/NDJSON output (normalizing timestamps/durations) and for exit
+   codes/stderr.
+1. **CLI** (`@derive(cli.Command)`): all v1 flags from
+   [schema.md](schema.md#1-cli-flags-and-defaults). `--mode syn` returns
+   `exit 2` (`unsupported_mode`) until Stage 2a; `--no-nmap` is accepted as a
+   no-op until Stage 3. `std.sys.Signals.open` (`SIGINT`/`SIGTERM`) registered
+   in the poller; `std.sys.ignore_sigpipe_scoped` for clean broken pipes.
+2. **Targets**: IPv4/IPv6 literals, IPv4 CIDR (host bits normalized), comma
+   lists, exclusions before expansion, dedup per canonical IP, `--max-targets`
+   cap; **IPv6 CIDR always rejected** (`exit 2`, `invalid_target`). Hostnames
+   resolved up front via `std.sys.Dns.resolve` + `SocketAddr.from_dns`; first
+   IPv4 (else first IPv6) by default, `--all-addresses` for every unique
+   address. Any resolution failure aborts before scanning (`exit 1`,
+   `resolve_failed`).
+3. **Ports**: default `1-65535`; `80`, `1-1024`, comma lists, `top100`,
+   `top1000` (clean-room data); offending token reported (`exit 2`).
+4. **System info (`sysinfo.blood`)**: Host-pure parsers for nofile, ephemeral
+   range, IPv4/IPv6 routes, interface link type (`ARPHRD`: Ethernet `1`,
+   loopback `772`, `none` `65534`, PPP `512`), and conntrack count/max, all
+   with fallbacks and `MemFs` tests.
+5. **Connect engine**: `connect_start` handling both `Connected` (inline) and
+   `InProgress` (poll + `connect_finish`); `wait_timers` + `TimerHeap` for
+   timeouts/retries; dense slot table + packed states; Section 7 scheduler,
+   limiter and backpressure controller; pure classifier per
+   [schema.md](schema.md#4-classification-and-retry-semantics).
+   `SO_LINGER` stays out (revisit only if C2/S3 show `TIME_WAIT` pressure).
+6. **Output**: streaming human output, JSON, NDJSON, `-o FILE` tee, TTY
+   progress line (Section 11), partial results with `complete: false` on
+   interrupt in every mode.
+7. **Tests**: `std.sim.NetEnv` engine tests (refusals, timeouts, retries,
+   backpressure halving/recovery, cancellation, IPv6 `::1`); parser/property
+   tests; classifier and sysinfo tests; `@budget(max_heap_allocs: 0)` hot-loop
+   wrapper; rootless netns fixtures (`unshare --user --map-root-user --net`)
+   for S1–S5 on loopback and veth.
+8. **CI**: GitHub Actions installing the pinned toolchain (checksum verified),
+   running `blood check`, `blood test`, `blood lint`, plus a rootless netns job.
+9. **Benchmark**: `bench/` harness, pinned `BASELINE_BIN`, first B1/B2/B9
+   connect results in `BENCHMARKS.md`.
 
 Acceptance:
 
-- Results identical to the connect engine on the test matrix.
-- Works with only `CAP_NET_RAW` (non-root user); explicit error otherwise.
-- No panics/traps on the fuzz corpus; no leaks under repeated scans.
-- Documented speedup over the reference baseline on the defined LAN benchmark.
+- Fixture ground truth matched for S1–S5 (IPv4 and `::1`), including counts.
+- All-filtered host (B9, connect defaults) within target or gap documented.
+- `SIGINT` exits `130` with partial results and `complete: false`; broken pipe
+  exits cleanly; `ulimit -n 256` scan completes with zero lost ports.
+- Gates green locally and in CI; hot-loop `@budget` test passes.
 
-### Stage 3 — v0.3 Nmap handoff and pipeline parity
+### Stage 2a — v0.2 Stateless SYN over raw L3 (IPv4)
 
 Tasks:
 
-1. Nmap handoff:
-   - After discovery on each host, run `nmap -Pn -p <open_ports> <target>`
-     via `std.sys.Process` (`run`/`spawn_io`); forward user arguments after
-     `--` verbatim (e.g. `-- -sV`, `-- -sC`, `-- -oX report.xml`).
-   - `--no-nmap` gives discovery-only output; `-g`/quiet mode and
-     `--host-port` do not spawn Nmap.
-   - If `nmap` is missing, warn on stderr and still print open ports.
-   - No embedded templates, NSE engine, scripting runtime, or TLS stack.
-2. Output: `-o/--output FILE` for persisting discovery results; scan stats and
-   timing summary on the terminal. No TUI, no SQLite, no session store.
-3. Optional terminal ASCII art banner (Section 9): static frame first on TTY
-   only; never on piped/machine output.
-4. Tests: fake `nmap` stub on PATH to assert exact argv and passthrough;
-   real-nmap comparison test optional/guarded on fixture ports; verify
-   `-o FILE` matches terminal output format.
+1. **C shim (`csrc/raw_sock.c`)**:
+   - TX: `AF_INET`/`SOCK_RAW`/`IPPROTO_RAW` + `IP_HDRINCL`, batched with
+     `sendmmsg`.
+   - RX: `AF_INET`/`SOCK_RAW`/`IPPROTO_TCP` and `IPPROTO_ICMP` sockets with
+     classic BPF (`SO_ATTACH_FILTER`) keeping only inbound replies (`dst_port`
+     in `[base, base + tries)` and TCP `SYN+ACK` or `RST`, plus ICMP
+     dest-unreachable), which also drops our own outgoing SYNs and kernel RSTs
+     on `lo` (whose `src_port`, not `dst_port`, is in the block); non-blocking,
+     drained with `recvmmsg`.
+   - Source IP per target via the kernel route lookup (connected UDP socket +
+     `getsockname`), no netlink needed.
+   - Capability probe & early drop: open the raw sockets at startup when
+     `--mode syn` or `--mode auto` is requested (`EPERM`/`EACCES` →
+     `cap_net_raw_required` for `syn`, fallback for `auto`), and **drop
+     `CAP_NET_RAW` (`capset`) immediately** before DNS resolution, packet
+     parsing, or Nmap handoff (if `auto` later selects `connect`, e.g. for IPv6
+     targets, simply close the unused raw fds). Also set `PR_SET_NO_NEW_PRIVS`
+     when Nmap handoff will not run (`--no-nmap`, `--json`, `--ndjson`,
+     `--quiet`) so file capabilities on `/usr/bin/nmap` remain usable when the
+     user explicitly relies on them.
+2. **Codec**: IPv4/TCP/ICMP encode/decode; default SYN options (MSS,
+   SACK-permitted, window scale); software checksums; ICMP quoted-header
+   parsing.
+3. **Engine**: Section 6 cookies, Section 7 scheduler, `TimerHeap`
+   retransmits per [schema.md](schema.md#4-classification-and-retry-semantics),
+   link-aware `--rate auto`, SYN `--concurrency auto` (stateless in-flight up to
+   65,536).
+4. **Conntrack awareness**: raw L3 traffic traverses netfilter; read
+   `nf_conntrack_count`/`nf_conntrack_max` and emit `conntrack_pressure` when
+   the scan would exceed ~80 % of headroom.
+5. **Mode selection**: `--mode syn` without capability → `exit 1`;
+   `--mode auto` falls back to connect with `syn_fallback_connect`.
+6. **Tests**: golden packets, checksum and cookie vectors, fuzz corpus
+   (truncated/malformed/duplicate/out-of-order/forged-cookie packets), rootless
+   netns veth + TUN + loopback fixtures, multi-host test.
+7. **Benchmark**: B2/B3/B9 on T0/T1/T1-tun/T3.
 
 Acceptance:
 
-- Handoff command and argument passthrough match direct nmap on fixture ports.
-- Missing-nmap path warns and exits cleanly; `--no-nmap` never spawns nmap.
-- JSON/NDJSON schemas documented; `-o FILE` produces the same results.
-- All gates green.
+- Identical results to the connect engine across S1–S5 on T0, T1 and T1-tun.
+- Works on Ethernet, `tun0` and `lo` with only `CAP_NET_RAW`; capability is no
+  longer held after setup (verified via `/proc/self/status`).
+- Zero traps on the fuzz corpus; forged cookies never produce results.
+- B9 SYN target (≤ 3 s all-filtered) met or gap documented.
 
-### Stage 4 — v0.4 Coverage and hardening
+### Stage 2b — v0.2.x Optional `AF_PACKET` fast path (Ethernet only)
 
-Tasks:
+Build only if B6/B9 show raw L3 limits (netfilter/conntrack overhead or pps
+ceiling):
 
-1. IPv6 parity on both engines; NDP-safe raw SYN design if not finished in
-   Stages 1–2.
-2. UDP scan basics (UDP probe + ICMP port-unreachable classification).
-3. Host discovery (ICMP/ARP where useful for local subnets), opt-in.
-4. Hardening: drop capabilities after socket setup where possible, fd and
-   memory limits, target expansion caps, signal-safe cleanup, no crash on
-   malformed responses.
-5. Performance: `blood profile` and `blood bench`; allocation audits
-   (`@budget(max_heap_allocs: 0)` on hot paths where applicable), buffer
-   reuse, worker scaling.
-6. Packaging: build script/Makefile, release binary, docs for Fedora
-   capabilities (`setcap cap_net_raw+ep`), security notes.
+- netlink route/neighbor lookup (`RTM_GETROUTE`/`RTM_GETNEIGH`, active ARP on
+  miss), Ethernet framing, `sendmmsg` TX, `TPACKET_V2` or `recvmmsg` RX (avoid
+  `TPACKET_V3` block-retire latency unless `tp_retire_blk_tov` ≤ 2 ms proves
+  harmless on B1/B3), `PACKET_IGNORE_OUTGOING`.
+- Selected automatically for `ARPHRD_ETHER` when available; raw L3 remains the
+  universal fallback. Same codec, cookies and state machine.
+- Acceptance: higher pps or lower CPU than 2a on T1/T3 with no regression on
+  B1/B3 and bounded ring RSS (D2).
 
-Acceptance:
+### Stage 3 — v0.3 Nmap handoff, banner and polish
 
-- IPv6/UDP coverage validated against fixtures.
-- Documented cap/limits behavior; graceful handling of SIGINT/SIGTERM.
-- Final benchmark report and release checklist complete.
+1. **Nmap handoff** (`output/nmap.blood`): human mode only; skipped for
+   `--no-nmap`, `--quiet`, `--json`, `--ndjson`. Per host in target order,
+   skip hosts with zero open ports. Argv via `std.sys.command(nmap_path)` +
+   `std.sys.arg(mut cmd, a)`: `-Pn [-6] -p <compressed ranges> <ip>` plus user
+   args after `--` verbatim. `--nmap-path` (default `nmap` from `PATH`).
+   Nmap runs with the user's normal privileges (BloodScan never elevates Nmap;
+   privileged Nmap flags after `--` such as `-sS` or `-O` require running as
+   root or granting capabilities to `nmap` itself).
+   Missing nmap → `nmap_missing`, exit 0; nmap non-zero → `nmap_failed`, exit 1.
+2. **Banner** (Section 11) embedded as consts, TTY/width/color guarded.
+3. **Tests**: fake-nmap stub (argv incl. `-6`, ranges, passthrough, skips,
+   missing/non-zero), optional real-nmap parity, banner goldens, `-o FILE`
+   byte equality with stdout.
 
-### Stage 5 — v1.0 (after stabilization)
+Acceptance: handoff matches direct nmap on fixtures (IPv4/IPv6); structured
+modes never spawn nmap; gates green.
 
-- Stable CLI and output schema, versioned docs, reproducible builds,
-  release tarballs, optional macOS BPF backend, fuzz/CI automation.
-- Only after Blood reaches a stable enough toolchain; otherwise stay on the
-  pinned pre-alpha line.
+### Stage 4 — v0.4 Hardening, performance, packaging
 
-## 6. Benchmark Protocol
+1. Stress suite C1–C6, malformed-response resilience, signal cleanup,
+   `std.SecureMap` audit for attacker-controlled keys.
+2. `blood profile --alloc --heap-live`, `blood bench`, ring/RSS sizing,
+   decision on `SO_LINGER` from S3/C2 data.
+3. Raw IPv6 SYN (raw L3 makes this mostly codec work; no NDP needed) as a
+   stretch goal; otherwise documented as post-v1 with `auto` → connect for IPv6.
+4. Packaging: stripped release binary, `setcap cap_net_raw+ep` docs, security
+   notes, final `BENCHMARKS.md` against every Section 1 target.
 
-See `test-plan.md` for the full protocol (pinned baseline scanner, like-for-like
-engines, paired ABBA runs, bootstrap CI, noise floor). Summary:
+### Stage 5 — v1.0
 
-- Record `uname -a`, CPU model, NIC/driver, kernel sysctls, and whether
-  scanning loopback, veth/netns, or physical LAN.
-- Target: 65,535 TCP ports on one host; also sparse open-port sets.
-- Compare connect-vs-connect, SYN-vs-SYN, adaptive-vs-adaptive; keep service
-  detection (Nmap handoff) as a separate phase. Never compare BloodScan
-  discovery against baseline+nmap as one number.
-- Metrics: wall time, ports/sec, open ports found (must match), CPU%, RSS,
-  dropped/retransmitted packets.
-- Scripts under `bench/`; results committed in `BENCHMARKS.md`.
+Stable CLI and schema, versioned docs, reproducible builds, release tarballs,
+fuzz automation in CI; optional macOS backend. Only on a sufficiently stable
+Blood toolchain.
 
-## 7. Risks and Mitigations
+## 9. Benchmark Protocol (summary)
+
+Full protocol in [test-plan.md](test-plan.md): pinned baseline, like-for-like
+engines, ABBA interleaving, bootstrap CI, noise floor, open-only redirected
+output, `--no-banner --no-progress`, defaults and tuned sweeps reported
+separately, service detection measured as its own phase. B9 (all-filtered
+host) is the headline real-world benchmark.
+
+## 10. Risks and Mitigations
 
 | Risk | Mitigation |
 | --- | --- |
-| Blood pre-alpha API/toolchain churn | Pin toolchain, isolate FFI, keep tests; use `blood rewrite` when upgrading |
-| Raw socket/kernel portability | Small C shim; Linux first; connect fallback; netns tests |
-| Kernel TCP stack interference (RST/SYN-ACK races) | BPF filtering, netns harness, documented firewall rules |
-| False positives under load | Retry/confirmation pass for ambiguous states; distinguish filtered vs closed |
-| Benchmark fairness | Fixed protocol, scripts, recorded environment, separate phases |
-| Safety/abuse | Explicit targets, conservative defaults, target caps, docs; no setuid |
-| Scope creep toward Nmap | v1 = discovery + Nmap handoff only; native detection/scripting explicitly post-v1 |
+| Blood pre-alpha churn / unknown performance | Stage 0.5 spike with go/no-go; pinned toolchain; FFI isolated in `csrc/` |
+| `Poll` 64-event batch limits throughput | Measured in Stage 0.5; optional `PollBackend` seam |
+| fd / ephemeral exhaustion | Auto concurrency + backpressure halving; never loses ports |
+| Conntrack table exhaustion (raw L3 and connect) | `conntrack_pressure` warning; Stage 2b `AF_PACKET` bypass if needed |
+| Packet loss from over-aggressive sending | Link-aware `--rate auto`, `--tries`, loss benchmarks (B4) |
+| Kernel RST / forged replies | Stateless cookies validated per packet; kernel RST treated as benign |
+| Licensing of data/code | Clean-room only; top-ports provenance recorded; no GPL/NPSL data |
+| Safety/abuse | Explicit targets, `--max-targets`, IPv6 CIDR rejected, cap drop after setup, no setuid |
+| Scope creep | v1 = discovery + Nmap handoff; everything else post-v1 or companion binaries |
 
-## 8. Immediate Next Step
+## 11. Terminal UX
 
-Start Stage 1 with the CLI skeleton, target/port parsing, tests, and the
-connect scanner loop; then add the local benchmark harness and record the
-first baseline against the reference scanner.
+**Human output (stdout)** — see [schema.md](schema.md#5-human-output): one
+`Open <ip>:<port>` line per open port as soon as it is found, then one summary
+line per host.
 
-## 9. Terminal UI and ASCII Art
+**Progress (stderr)** — only when stderr is a TTY and not `--quiet`/
+`--no-progress`/`--json`/`--ndjson`: a single line redrawn at most 4×/s, e.g.
+`41% 26870/65535 ports · 3 open · 18.4k pps · ETA 2s`. Before writing an `Open`
+line to stdout the progress line is cleared (`\r\x1b[K` on stderr) so the two
+never interleave. Cleared on completion.
 
-Assets in the repo (`assets/`), the BLOODSCAN ASCII wordmark:
-- `assets/banner.txt` — plain monochrome banner (10 lines, 89 cols).
-- `assets/banner_red.ans` — truecolor red variant.
-- `assets/banner_red_16.ans` — 16-color ANSI red variant.
+**Banner (stderr)** — assets `assets/banner.txt`, `banner_red.ans`,
+`banner_red_16.ans` (10 lines, 89 cols):
 
-Use these as the default interactive TTY splash, selecting the variant by
-terminal color support (truecolor > 16-color > mono).
+- Embedded as `const` strings in `ui/banner.blood` (Blood `0.0.26` has no
+  `@embed`), with a test asserting byte parity with `assets/`.
+- Shown only if `std.sys.Stdio.is_tty(2)`, not `TERM=dumb`, and none of
+  `--json`, `--ndjson`, `--quiet`, `--no-banner`.
+- Width: open `/dev/tty` with `std.sys.Fs.open` → `std.sys.Tty.winsize(fd)`
+  (takes a `std.os.Fd`, not an `i32`) → close; fall back to `COLUMNS`. Width
+  `< 89` or unknown → one compact header line instead of the art.
+- Color: `--mono`/`NO_COLOR` → mono; `COLORTERM=truecolor|24bit` → truecolor;
+  color-capable `TERM` → 16-color; else mono.
+- Tests: widths 79/80/89, all variants, `NO_COLOR`, `TERM=dumb`, non-TTY
+  silence, stdout cleanliness.
 
-UI rules for the scanner:
-- Terminal-first and fast: the banner is written to **stderr**, only when
-  stderr is an interactive TTY; stdout (table/JSON/NDJSON/`-o FILE`) stays
-  clean and machine-parseable. Never print it when piped, in CI, or with
-  `--json` / `--ndjson` / `--quiet` / `--no-banner`.
-- Flags (planned): `--no-banner`, `--banner`, `--mono`; respect `NO_COLOR`.
-  Default: static banner on interactive TTY.
-- Embed the banner text/ANSI variants in the binary (or load the `assets/`
-  files); no Python/runtime dependency. Keep the added binary footprint tiny
-  (the three files total ~5.3 KB; measure with D1) and startup unaffected.
-- Banner is disabled during benchmarks and whenever output is non-interactive.
-- No animation or full-screen UI in v1; larger UI experiments stay post-v1.
-- Tests: golden banner output, variant selection (truecolor/16-color/mono),
-  `NO_COLOR`, non-TTY silence, JSON/NDJSON cleanliness, zero impact when
-  disabled.
+## 12. Immediate Next Steps
 
-Placement: static banner in Stage 3 (after the speed core works).
+1. Commit the updated docs.
+2. Run the Stage 0.5 spike and record the go/no-go result here.
+3. Start Stage 1 with `sysinfo.blood`, CLI, targets/ports, and the
+   `NetEnv`-tested connect engine; set up CI on the first PR.
 
-## 10. Post-v1 Direction (Long-Term, Not Committed)
+## 13. Post-v1 Direction
 
-Once the discovery core is demonstrably better than the baseline scanner and the tool is
-stable, we can consider growing toward a fuller Nmap-like scanner: native
-service/version detection, OS fingerprinting, NSE-compatible scripting,
-lightweight UDP depth, filtering analysis and optional evasion options. This
-is a long, hard road; it must not delay or bloat the v1 fast-discovery scope.
+From [future-ideas.md](future-ideas.md) and
+[ai-integration-plan.md](ai-integration-plan.md): companion `bloodscan-mcp`,
+full `--adaptive`, randomized order, UDP, external nuclei/NSE handoff, and —
+much later — native service/OS probes. None may slow down or bloat the v1
+binary.

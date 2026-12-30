@@ -1,17 +1,21 @@
 # BloodScan
 
 Fast TCP port scanner written in [Blood](https://blood-lang.org): fast port
-discovery first, then Nmap handoff, with a long-term post-v1 ambition of
-broader Nmap-like coverage.
+discovery first (connect + stateless raw SYN), then Nmap handoff, with a
+long-term post-v1 ambition of broader Nmap-like coverage.
 
-Status: bootstrapping (Stage 0). Documentation lives in [docs/](docs/README.md):
+Status: bootstrapping (Stage 0 done; Stage 0.5 feasibility spike next).
+Documentation lives in [docs/](docs/README.md):
+[CLI & output schema](docs/schema.md),
 [implementation plan](docs/implementation-plan.md),
 [test plan](docs/test-plan.md),
-[AI integration plan](docs/ai-integration-plan.md) and
+[AI integration plan](docs/ai-integration-plan.md), and
 [future ideas](docs/future-ideas.md).
-Terminal UI: optional TTY-only BLOODSCAN ASCII banner (assets/banner.txt,
-assets/banner_red.ans, assets/banner_red_16.ans) is planned in
-[implementation plan](docs/implementation-plan.md) Section 9.
+Terminal UX: streaming human output, TTY progress line, and optional TTY-only
+BLOODSCAN ASCII banner (`assets/banner*.ans/.txt`, embedded as consts with
+width/color guards) are specified in
+[implementation plan](docs/implementation-plan.md#11-terminal-ux) and
+[schema.md](docs/schema.md).
 
 ## Requirements
 
@@ -30,10 +34,11 @@ blood build bloodscan.main -o bloodscan
 
 ## Roadmap
 
-- **v0.1** — connect scan engine, CLI, terminal output (JSON/NDJSON, `-o FILE`), tests, benchmark baseline
-- **v0.2** — raw SYN engine via a small C shim (`AF_PACKET` + BPF)
-- **v0.3** — Nmap handoff and pipeline parity
-- **v0.4** — IPv6/UDP, hardening, performance and packaging
+- **Stage 0.5** — feasibility spike: 65k loopback connect throughput, `SimNet` timeout support, C FFI build + `POLL_BATCH` check
+- **v0.1** — Host-pure connect engine (`std.sys.Net` + `std.sys.Poll` + `TimerHeap`), auto concurrency + backpressure, link-aware defaults, human/JSON/NDJSON (`-o FILE`), TTY progress, rootless netns fixtures, CI, benchmark baseline
+- **v0.2** — stateless raw L3 IPv4 SYN engine (`AF_INET`/`SOCK_RAW` + `IP_HDRINCL`, O(1) SipHash cookies, works on Ethernet/`tun0`/`lo`, early `CAP_NET_RAW` drop); optional Stage 2b `AF_PACKET` fast path if benchmarks warrant it
+- **v0.3** — Nmap handoff (human mode only, `--nmap-path`, range compression), embedded TTY banner, and CLI polish
+- **v0.4** — stress hardening (C1–C6), allocation/profile audits, optional raw IPv6 SYN, packaging, and final benchmark report
 
 ## Usage Policy
 
