@@ -1,0 +1,141 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build release archive (${{ matrix.platform }})
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-x86_64
+          - os: macos-15
+            platform: macos-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Clang (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+
+      - name: Install Blood 0.0.26 (SHA-256 verified release tarball)
+        run: |
+          (
+            set -eu
+            ver=0.0.26
+            platform=$(uname -sm) || exit 1
+            case "$platform" in
+              "Darwin arm64") host=macos-arm64 ;;
+              "Linux x86_64") host=linux-x86_64 ;;
+              "Linux aarch64") host=linux-arm64 ;;
+              *) echo "no prebuilt blood $ver for $platform" >&2; exit 1 ;;
+            esac
+            [ -n "$HOME" ] || exit 1
+            dir="$HOME/.local/blood"
+            if [ -e "$dir" ] || [ -L "$dir" ]; then echo "$dir already exists" >&2; exit 1; fi
+            mkdir -p "$HOME/.local" || exit 1
+            tmp=$(mktemp -d "$HOME/.local/blood.XXXXXX") || exit 1
+            [ -n "$tmp" ] || exit 1
+            cleanup() {
+              rc=$?
+              if [ ! -L "$tmp" ] && [ ! -L "$tmp/install" ] &&
+                 [ ! -L "$tmp/install/std-store" ] && [ -d "$tmp/install/std-store" ]; then
+                find -P "$tmp/install/std-store" -type d -exec chmod u+w {} + || :
+              fi
+              rm -rf "$tmp" || :
+              return "$rc"
+            }
+            trap cleanup EXIT
+            archive="blood-$ver-$host.tar.gz"
+            base="https://github.com/anomalyco/blood/releases/download/v$ver"
+            curl -fsSL "$base/$archive" -o "$tmp/$archive" || exit 1
+            curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt" || exit 1
+            (
+              cd -- "$tmp" || exit 1
+              grep "  $archive\$" SHA256SUMS.txt > archive.sha256 || exit 1
+              if command -v sha256sum >/dev/null; then sha256sum -c archive.sha256 || exit 1
+              else shasum -a 256 -c archive.sha256 || exit 1; fi
+            ) || exit 1
+            mkdir -m 0755 "$tmp/install" || exit 1
+            tar -xzf "$tmp/$archive" -C "$tmp/install" || exit 1
+            if [ ! -x "$tmp/install/blood" ] ||
+               [ ! -s "$tmp/install/std-store/sysroot.k2" ]; then
+              echo "expected blood and its standard library at the archive root" >&2
+              exit 1
+            fi
+            mv "$tmp/install" "$dir" || exit 1
+          ); [ $? -eq 0 ] && export PATH="$HOME/.local/blood:$PATH" && "$HOME/.local/blood/blood" --version
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+
+      - name: Verify gates and build release binary
+        run: |
+          blood --version
+          blood check
+          blood test
+          blood lint
+          blood build bloodscan.main -o bloodscan
+          file ./bloodscan
+          ls -lh ./bloodscan
+
+      - name: Package tarball
+        env:
+          TAG: ${{ github.ref_name }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          pkg="bloodscan-${TAG}-${PLATFORM}"
+          mkdir -p "dist/${pkg}"
+          cp bloodscan README.md LICENSE "dist/${pkg}/"
+          chmod +x "dist/${pkg}/bloodscan"
+          tar -C dist -czf "dist/${pkg}.tar.gz" "${pkg}"
+          rm -rf "dist/${pkg}"
+          ls -lh "dist/${pkg}.tar.gz"
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          args=(--title "BloodScan ${TAG}" --generate-notes)
+          case "$TAG" in
+            v0.*|*-*) args+=(--prerelease) ;;
+          esac
+          gh release create "$TAG" dist/*.tar.gz dist/SHA256SUMS.txt "${args[@]}"
