@@ -3,11 +3,16 @@
 #
 # Zero sudo: every test runs inside `unshare --user --map-root-user --net`.
 # Subcommands:
-#   smoke <bloodscan_bin>       S1 (all closed), S2 (sparse open v4/v6),
-#                               S4/S5 (nftables DROP on 20001-20100, timeout 150 ms)
-#   veth-smoke <bloodscan_bin>  T1 S2 over a veth pair between two child netns;
-#                               falls back to loopback S2 with a clear note if
-#                               the kernel restricts veth inside userns.
+#   smoke <bloodscan_bin>                         S1 (all closed), S2 (sparse open v4/v6),
+#                                                 S4/S5 (nftables DROP on 20001-20100, timeout 150 ms)
+#   e2e <bloodscan_bin>                           E2E suite: human/JSON/NDJSON output & -o FILE tee,
+#                                                 SIGINT (130) & SIGTERM (143) across all formats,
+#                                                 --rate pacing, --quiet, TERM=dumb (PTY),
+#                                                 S3 dense-open (64 ports), excluded-target warning.
+#   veth-smoke [--require-veth] <bloodscan_bin>   T1 S2 over a veth pair between two child netns;
+#                                                 fails loudly when --require-veth, CI=true, or
+#                                                 REQUIRE_VETH=1 is set and veth fails; otherwise
+#                                                 prints a loud WARNING before loopback fallback.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,7 +29,11 @@ S1_RANGE="19101-19120"
 S2_RANGE="19101-19120"
 S2_PORTS="19101,19105,19113"
 S2_OPENS="19101,19105,19113"
+S3_BASE_PORT="21001"
+S3_DENSE_COUNT="64"
+S3_SCAN_RANGE="21001-21100"
 FILTER_RANGE="20001-20100"
+SIGNAL_DROP_RANGE="20001-20200"
 S5_PORTS="20001,20005,20011,20021"
 S5_OPENS="20001,20005,20011,20021"
 S5_FILTER_RANGE="20061-20080"
@@ -47,7 +56,8 @@ usage() {
   cat >&2 <<'EOF'
 Usage:
   tests/netns.sh smoke <bloodscan_bin>
-  tests/netns.sh veth-smoke <bloodscan_bin>
+  tests/netns.sh e2e <bloodscan_bin>
+  tests/netns.sh veth-smoke [--require-veth] <bloodscan_bin>
 EOF
 }
 
@@ -366,6 +376,633 @@ run_s5() {
   log "OK S5 mixed"
 }
 
+start_dense_fixture() {
+  local bind="$1"
+  local base_port="$2"
+  local count="$3"
+  local tag="$4"
+  local ready="$TMPDIR_NET/ready-$tag.json"
+  local err="$TMPDIR_NET/fixture-$tag.err"
+  python3 "$FIXTURE_SERVER" --bind "$bind" --base-port "$base_port" --dense-count "$count" --ready-file "$ready" \
+    >/dev/null 2>"$err" &
+  local pid=$!
+  FIXTURE_PIDS+=("$pid")
+  if ! wait_for_file "$ready" "$pid" 100; then
+    cat "$err" >&2 || true
+    die "dense fixture_server did not become ready for $bind base=$base_port count=$count"
+  fi
+}
+
+run_e2e_formats_and_tee() {
+  local bin="$1"
+  log "E2E human/JSON/NDJSON format and -o FILE tee verification"
+  start_fixture 127.0.0.1 "$S2_PORTS" e2e-v4
+  start_fixture ::1 "$S2_PORTS" e2e-v6
+
+  local human_out="$TMPDIR_NET/e2e-human.out"
+  local human_tee="$TMPDIR_NET/e2e-human.tee"
+  local human_err="$TMPDIR_NET/e2e-human.err"
+  run_bloodscan "$bin" "$human_out" "$human_err" 127.0.0.1 ::1 \
+    -p "$S2_RANGE" --mode connect --timeout 150 --no-banner --no-progress --no-nmap -o "$human_tee"
+
+  local json_out="$TMPDIR_NET/e2e-json.out"
+  local json_tee="$TMPDIR_NET/e2e-json.tee"
+  local json_err="$TMPDIR_NET/e2e-json.err"
+  run_bloodscan "$bin" "$json_out" "$json_err" 127.0.0.1 ::1 \
+    -p "$S2_RANGE" --mode connect --timeout 150 --json --no-banner --no-progress --no-nmap -o "$json_tee"
+  verify_json "$json_out" \
+    "127.0.0.1|$S2_OPENS|17|0|0|20" \
+    "::1|$S2_OPENS|17|0|0|20"
+
+  local ndjson_out="$TMPDIR_NET/e2e-ndjson.out"
+  local ndjson_tee="$TMPDIR_NET/e2e-ndjson.tee"
+  local ndjson_err="$TMPDIR_NET/e2e-ndjson.err"
+  run_bloodscan "$bin" "$ndjson_out" "$ndjson_err" 127.0.0.1 ::1 \
+    -p "$S2_RANGE" --mode connect --timeout 150 --ndjson --no-banner --no-progress --no-nmap -o "$ndjson_tee"
+
+  python3 - "$human_out" "$human_tee" "$json_out" "$json_tee" "$ndjson_out" "$ndjson_tee" <<'PY'
+import json
+import re
+import sys
+
+human_out_p, human_tee_p, json_out_p, json_tee_p, ndjson_out_p, ndjson_tee_p = sys.argv[1:7]
+
+def read_bytes(path: str) -> bytes:
+    with open(path, "rb") as f:
+        return f.read()
+
+# 1. Byte-identical -o FILE tee verification across all 3 output modes
+for label, out_p, tee_p in [
+    ("human", human_out_p, human_tee_p),
+    ("json", json_out_p, json_tee_p),
+    ("ndjson", ndjson_out_p, ndjson_tee_p),
+]:
+    b_out = read_bytes(out_p)
+    b_tee = read_bytes(tee_p)
+    if b_out != b_tee:
+        print(f"FAIL tee mismatch in {label}: stdout={len(b_out)}B != file={len(b_tee)}B", file=sys.stderr)
+        sys.exit(1)
+
+# 2. Human output format verification (rows + summary, IPv4 & IPv6, no ANSI)
+human_raw = read_bytes(human_out_p)
+if b"\x1b" in human_raw:
+    print("FAIL human redirected stdout contains ESC byte", file=sys.stderr)
+    sys.exit(1)
+
+human_lines = human_raw.decode("utf-8").splitlines()
+open_v4: set[int] = set()
+open_v6: set[int] = set()
+summaries: dict[str, str] = {}
+re_v4 = re.compile(r"^Open 127\.0\.0\.1:(\d+)$")
+re_v6 = re.compile(r"^Open \[::1\]:(\d+)$")
+re_sum = re.compile(
+    r"^# (127\.0\.0\.1|::1): 3 open, 17 closed, 0 filtered, 0 unknown \(\d+\.\d{2} s, connect\)$"
+)
+
+for line in human_lines:
+    m = re_v4.match(line)
+    if m:
+        open_v4.add(int(m.group(1)))
+        continue
+    m = re_v6.match(line)
+    if m:
+        open_v6.add(int(m.group(1)))
+        continue
+    m = re_sum.match(line)
+    if m:
+        host = m.group(1)
+        if host in summaries:
+            print(f"FAIL duplicate human summary for {host}", file=sys.stderr)
+            sys.exit(1)
+        summaries[host] = line
+        continue
+    print(f"FAIL unexpected human output line: {line!r}", file=sys.stderr)
+    sys.exit(1)
+
+expected_ports = {19101, 19105, 19113}
+assert open_v4 == expected_ports, f"human v4 open={open_v4} != {expected_ports}"
+assert open_v6 == expected_ports, f"human v6 open={open_v6} != {expected_ports}"
+assert set(summaries) == {"127.0.0.1", "::1"}, f"human summaries={set(summaries)}"
+assert len(human_lines) == 8, f"expected 8 human lines, got {len(human_lines)}"
+
+# 3. NDJSON output format verification
+ndjson_lines = read_bytes(ndjson_out_p).decode("utf-8").splitlines()
+assert len(ndjson_lines) >= 4, f"too few NDJSON lines: {len(ndjson_lines)}"
+events = [json.loads(line) for line in ndjson_lines]
+for idx, ev in enumerate(events):
+    assert ev.get("schema_version") == 1, f"line {idx}: bad schema_version {ev}"
+    assert ev.get("kind") == "bloodscan.event", f"line {idx}: bad kind {ev}"
+    assert isinstance(ev.get("type"), str), f"line {idx}: missing type {ev}"
+
+start_ev = events[0]
+assert start_ev["type"] == "scan_start", f"first event not scan_start: {start_ev}"
+assert start_ev["tool"]["name"] == "bloodscan" and isinstance(start_ev["tool"]["version"], str) and start_ev["tool"]["version"]
+assert start_ev["engine"] == "connect"
+assert start_ev["requested_mode"] == "connect"
+assert isinstance(start_ev["started_at"], str) and "T" in start_ev["started_at"]
+assert start_ev["targets"] == ["127.0.0.1", "::1"]
+assert len(start_ev["hosts"]) == 2
+for h in start_ev["hosts"]:
+    for key in ("ip", "family", "link", "hostnames"):
+        assert key in h, f"scan_start host missing {key}: {h}"
+for key in ("ports", "timeout_ms", "tries", "concurrency", "rate_pps", "exclude", "all_addresses"):
+    assert key in start_ev["options"], f"scan_start options missing {key}: {start_ev['options']}"
+
+open_events: set[tuple[str, int]] = set()
+host_done_events: dict[str, dict] = {}
+for ev in events[1:-1]:
+    etype = ev["type"]
+    if etype == "open_port":
+        assert ev.get("state") == "open", f"bad open_port state: {ev}"
+        assert isinstance(ev.get("ip"), str) and isinstance(ev.get("port"), int)
+        open_events.add((ev["ip"], ev["port"]))
+    elif etype == "host_done":
+        ip = ev.get("ip")
+        assert isinstance(ip, str) and ip not in host_done_events, f"bad/dup host_done: {ev}"
+        assert isinstance(ev.get("duration_ms"), int) and ev["duration_ms"] >= 0
+        assert ev.get("counts") == {"scanned": 20, "open": 3, "closed": 17, "filtered": 0, "unknown": 0}, ev
+        host_done_events[ip] = ev
+    elif etype == "progress":
+        print(f"FAIL unexpected progress event with --no-progress: {ev}", file=sys.stderr)
+        sys.exit(1)
+
+expected_ndjson_opens = {(ip, p) for ip in ("127.0.0.1", "::1") for p in expected_ports}
+assert open_events == expected_ndjson_opens, f"ndjson open_port={open_events} != {expected_ndjson_opens}"
+assert set(host_done_events) == {"127.0.0.1", "::1"}, f"ndjson host_done={set(host_done_events)}"
+
+end_ev = events[-1]
+assert end_ev["type"] == "scan_end", f"last event not scan_end: {end_ev}"
+assert isinstance(end_ev.get("duration_ms"), int) and end_ev["duration_ms"] >= 0
+assert end_ev.get("complete") is True, end_ev
+assert end_ev.get("interrupted") is False, end_ev
+assert end_ev.get("summary") == {
+    "hosts": 2,
+    "ports_scanned": 40,
+    "open": 6,
+    "closed": 34,
+    "filtered": 0,
+    "unknown": 0,
+}, end_ev
+PY
+
+  stop_fixtures
+  log "OK E2E formats & -o FILE tee"
+}
+
+run_e2e_s3_dense() {
+  local bin="$1"
+  local out="$TMPDIR_NET/e2e-s3.json"
+  local err="$TMPDIR_NET/e2e-s3.err"
+  local ready="$TMPDIR_NET/ready-s3.json"
+  log "E2E S3 dense-open fixture ($S3_DENSE_COUNT simultaneous listeners in $S3_SCAN_RANGE)"
+  start_dense_fixture 127.0.0.1 "$S3_BASE_PORT" "$S3_DENSE_COUNT" s3
+  run_bloodscan "$bin" "$out" "$err" 127.0.0.1 \
+    -p "$S3_SCAN_RANGE" --mode connect --timeout 150 --json --no-banner --no-progress --no-nmap
+
+  python3 - "$ready" "$out" "$S3_BASE_PORT" "$S3_DENSE_COUNT" <<'PY'
+import json
+import sys
+
+ready_path, out_path, base_s, count_s = sys.argv[1:5]
+base = int(base_s)
+count = int(count_s)
+expected = list(range(base, base + count))
+
+with open(ready_path, encoding="utf-8") as f:
+    truth = json.load(f)
+assert truth["open_ports"] == expected, f"fixture ready mismatch: {len(truth['open_ports'])} ports"
+
+with open(out_path, encoding="utf-8") as f:
+    doc = json.load(f)
+assert doc["complete"] is True, doc
+assert len(doc["hosts"]) == 1, doc
+host = doc["hosts"][0]
+assert host["ip"] == "127.0.0.1"
+assert host["open_ports"] == expected, (
+    f"S3 open_ports mismatch: found {len(host['open_ports'])}, "
+    f"missing={sorted(set(expected) - set(host['open_ports']))}, "
+    f"extra={sorted(set(host['open_ports']) - set(expected))}"
+)
+assert host["counts"] == {
+    "scanned": 100,
+    "open": count,
+    "closed": 100 - count,
+    "filtered": 0,
+    "unknown": 0,
+}, host["counts"]
+assert doc["summary"] == {
+    "hosts": 1,
+    "ports_scanned": 100,
+    "open": count,
+    "closed": 100 - count,
+    "filtered": 0,
+    "unknown": 0,
+}, doc["summary"]
+PY
+
+  stop_fixtures
+  log "OK E2E S3 dense-open ($S3_DENSE_COUNT/64, 0 FP)"
+}
+
+run_e2e_signals() {
+  local bin="$1"
+  log "E2E SIGINT (130) & SIGTERM (143) interruption across human/JSON/NDJSON"
+  nft_input_chain
+  run_nft add rule inet "$NFT_TABLE" input tcp dport "$SIGNAL_DROP_RANGE" drop
+
+  python3 - "$bin" "$SIGNAL_DROP_RANGE" <<'PY'
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+
+bin_path, drop_range = sys.argv[1:3]
+re_human_int = re.compile(
+    r"^# 127\.0\.0\.1: (\d+) open, (\d+) closed, (\d+) filtered, (\d+) unknown "
+    r"\(\d+\.\d{2} s, connect\) \[interrupted\]$",
+    re.MULTILINE,
+)
+
+for sig, expected_rc, sig_name in [
+    (signal.SIGINT, 130, "SIGINT"),
+    (signal.SIGTERM, 143, "SIGTERM"),
+]:
+    for mode_name, extra_args in [
+        ("human", []),
+        ("json", ["--json"]),
+        ("ndjson", ["--ndjson"]),
+    ]:
+        cmd = [
+            bin_path,
+            "127.0.0.1",
+            "-p",
+            drop_range,
+            "--mode",
+            "connect",
+            "--timeout",
+            "5000",
+            "--no-banner",
+            "--no-progress",
+            "--no-nmap",
+            *extra_args,
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        time.sleep(0.25)
+        if proc.poll() is not None:
+            out_b, err_b = proc.communicate(timeout=5)
+            raise AssertionError(
+                f"{sig_name}/{mode_name}: exited before signal with rc={proc.returncode}, "
+                f"stdout={out_b!r}, stderr={err_b!r}"
+            )
+        os.kill(proc.pid, sig)
+        out_b, err_b = proc.communicate(timeout=5)
+        out = out_b.decode("utf-8", errors="replace")
+        err = err_b.decode("utf-8", errors="replace")
+        assert proc.returncode == expected_rc, (
+            f"{sig_name}/{mode_name}: rc={proc.returncode} != {expected_rc}\n"
+            f"stdout={out!r}\nstderr={err!r}"
+        )
+
+        if mode_name == "human":
+            m = re_human_int.search(out)
+            assert m is not None, (
+                f"{sig_name}/human: missing [interrupted] summary line\nstdout={out!r}"
+            )
+            o, c, f_cnt, u = (int(m.group(i)) for i in range(1, 5))
+            assert u > 0, f"{sig_name}/human: expected unknown > 0, got {u}\nstdout={out!r}"
+            assert o + c + f_cnt + u == 200, (
+                f"{sig_name}/human: counts sum {o+c+f_cnt+u} != 200\nstdout={out!r}"
+            )
+        elif mode_name == "json":
+            doc = json.loads(out)
+            assert doc.get("complete") is False, f"{sig_name}/json: complete != false: {doc}"
+            assert doc["summary"]["unknown"] > 0, f"{sig_name}/json: summary.unknown <= 0: {doc}"
+            assert doc["hosts"][0]["counts"]["unknown"] > 0, f"{sig_name}/json: host unknown <= 0"
+            counts = doc["hosts"][0]["counts"]
+            assert counts["open"] + counts["closed"] + counts["filtered"] + counts["unknown"] == 200
+        else:
+            lines = [ln for ln in out.splitlines() if ln.strip()]
+            assert len(lines) >= 3, f"{sig_name}/ndjson: too few lines: {lines!r}"
+            events = [json.loads(ln) for ln in lines]
+            assert events[0]["type"] == "scan_start", events[0]
+            host_dones = [e for e in events if e.get("type") == "host_done"]
+            assert len(host_dones) == 1, f"{sig_name}/ndjson: expected 1 host_done, got {host_dones}"
+            assert host_dones[0]["counts"]["unknown"] > 0, host_dones[0]
+            end_ev = events[-1]
+            assert end_ev["type"] == "scan_end", end_ev
+            assert end_ev.get("complete") is False, end_ev
+            assert end_ev.get("interrupted") is True, end_ev
+            assert end_ev["summary"]["unknown"] > 0, end_ev
+PY
+
+  nft_reset
+  log "OK E2E SIGINT/SIGTERM across human, JSON, NDJSON"
+}
+
+run_e2e_rate_pacing() {
+  local bin="$1"
+  log "E2E --rate 200 pacing on 100 dropped ports ($FILTER_RANGE, timeout 100 ms)"
+  nft_input_chain
+  run_nft add rule inet "$NFT_TABLE" input tcp dport "$FILTER_RANGE" drop
+
+  python3 - "$bin" "$FILTER_RANGE" <<'PY'
+import json
+import subprocess
+import sys
+import time
+
+bin_path, port_range = sys.argv[1:3]
+t0 = time.monotonic()
+proc = subprocess.run(
+    [
+        bin_path,
+        "127.0.0.1",
+        "-p",
+        port_range,
+        "--mode",
+        "connect",
+        "--timeout",
+        "100",
+        "--rate",
+        "200",
+        "--json",
+        "--no-banner",
+        "--no-progress",
+        "--no-nmap",
+    ],
+    capture_output=True,
+    text=True,
+    check=False,
+)
+elapsed = time.monotonic() - t0
+assert proc.returncode == 0, f"rate pacing rc={proc.returncode} stderr={proc.stderr!r}"
+doc = json.loads(proc.stdout)
+assert doc["complete"] is True, doc
+assert doc["options"]["rate_pps"] == 200, doc["options"]
+assert doc["hosts"][0]["counts"] == {
+    "scanned": 100,
+    "open": 0,
+    "closed": 0,
+    "filtered": 100,
+    "unknown": 0,
+}, doc["hosts"][0]["counts"]
+# 100 probes at 200 pps requires 99 * 5 ms = 0.495 s launch spread (+ 0.10 s timeout)
+assert elapsed >= 0.35, f"--rate 200 pacing too fast: elapsed={elapsed:.3f}s (expected >= 0.35s)"
+print(f"[netns] rate pacing verified: 100 dropped ports @ 200 pps took {elapsed:.3f}s", file=sys.stderr)
+PY
+
+  nft_reset
+  log "OK E2E --rate pacing"
+}
+
+run_e2e_quiet_and_term_dumb() {
+  local bin="$1"
+  log "E2E --quiet minimal output and TERM=dumb (PTY) zero-ANSI verification"
+  start_fixture 127.0.0.1 "$S2_PORTS" e2e-qt
+
+  python3 - "$bin" "$S2_RANGE" <<'PY'
+import errno
+import os
+import pty
+import select
+import subprocess
+import sys
+
+bin_path, port_range = sys.argv[1:3]
+
+# 1. Verify warning is emitted without --quiet, and completely suppressed with --quiet
+noisy = subprocess.run(
+    [
+        bin_path,
+        "127.0.0.1",
+        "-p",
+        port_range,
+        "--mode",
+        "connect",
+        "--timeout",
+        "150",
+        "--concurrency",
+        "999999",
+        "--no-banner",
+        "--no-progress",
+        "--no-nmap",
+    ],
+    capture_output=True,
+    text=True,
+    check=False,
+)
+assert noisy.returncode == 0, noisy.stderr
+assert "concurrency_capped" in noisy.stderr, f"expected concurrency_capped warning on stderr, got: {noisy.stderr!r}"
+
+quiet = subprocess.run(
+    [
+        bin_path,
+        "127.0.0.1",
+        "-p",
+        port_range,
+        "--mode",
+        "connect",
+        "--timeout",
+        "150",
+        "--concurrency",
+        "999999",
+        "--quiet",
+    ],
+    capture_output=True,
+    text=True,
+    check=False,
+)
+assert quiet.returncode == 0, quiet.stderr
+assert quiet.stderr == "", f"--quiet must suppress all stderr, got: {quiet.stderr!r}"
+assert "\x1b" not in quiet.stdout, f"--quiet stdout contained ESC: {quiet.stdout!r}"
+for port in (19101, 19105, 19113):
+    assert f"Open 127.0.0.1:{port}" in quiet.stdout, quiet.stdout
+assert "# 127.0.0.1: 3 open, 17 closed, 0 filtered, 0 unknown" in quiet.stdout, quiet.stdout
+
+# 2. Verify TERM=dumb disables ANSI escapes even when stdout is a real PTY
+def run_in_pty(term_value: str) -> tuple[int, bytes, bytes]:
+    master_fd, slave_fd = pty.openpty()
+    env = dict(os.environ)
+    env.pop("NO_COLOR", None)
+    env["TERM"] = term_value
+    proc = subprocess.Popen(
+        [
+            bin_path,
+            "127.0.0.1",
+            "-p",
+            port_range,
+            "--mode",
+            "connect",
+            "--timeout",
+            "150",
+            "--no-banner",
+            "--no-progress",
+            "--no-nmap",
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=slave_fd,
+        stderr=subprocess.PIPE,
+        env=env,
+        close_fds=True,
+    )
+    os.close(slave_fd)
+    chunks: list[bytes] = []
+    try:
+        while True:
+            r, _, _ = select.select([master_fd], [], [], 5.0)
+            if not r:
+                if proc.poll() is not None:
+                    break
+                raise TimeoutError(f"timed out reading PTY for TERM={term_value}")
+            try:
+                data = os.read(master_fd, 4096)
+            except OSError as exc:
+                if exc.errno == errno.EIO:
+                    break
+                raise
+            if not data:
+                break
+            chunks.append(data)
+    finally:
+        os.close(master_fd)
+    err_b = proc.stderr.read() if proc.stderr is not None else b""
+    rc = proc.wait(timeout=5)
+    return rc, b"".join(chunks), err_b
+
+rc_color, out_color, err_color = run_in_pty("xterm-256color")
+assert rc_color == 0, f"PTY xterm-256color failed rc={rc_color} err={err_color!r}"
+assert b"\x1b[1;32mOpen\x1b[0m " in out_color, (
+    f"PTY positive control failed: expected ANSI color under TERM=xterm-256color, got {out_color!r}"
+)
+
+rc_dumb, out_dumb, err_dumb = run_in_pty("dumb")
+assert rc_dumb == 0, f"PTY TERM=dumb failed rc={rc_dumb} err={err_dumb!r}"
+assert b"\x1b[" not in out_dumb and b"\x1b" not in out_dumb, (
+    f"TERM=dumb emitted ANSI escape sequence: {out_dumb!r}"
+)
+dumb_text = out_dumb.decode("utf-8", errors="replace").replace("\r\n", "\n")
+for port in (19101, 19105, 19113):
+    assert f"Open 127.0.0.1:{port}" in dumb_text, dumb_text
+assert "# 127.0.0.1: 3 open, 17 closed, 0 filtered, 0 unknown" in dumb_text, dumb_text
+PY
+
+  stop_fixtures
+  log "OK E2E --quiet & TERM=dumb"
+}
+
+run_e2e_excluded_target_warning() {
+  local bin="$1"
+  log "E2E excluded-target warning verification (localhost excluded via --exclude 127.0.0.1,::1)"
+
+  python3 - "$bin" <<'PY'
+import json
+import subprocess
+import sys
+
+bin_path = sys.argv[1]
+base_args = [
+    bin_path,
+    "localhost",
+    "-p",
+    "19101",
+    "--mode",
+    "connect",
+    "--timeout",
+    "150",
+    "--exclude",
+    "127.0.0.1,::1",
+    "--no-banner",
+    "--no-progress",
+    "--no-nmap",
+]
+
+# Human mode: must emit target_excluded warning on stderr instead of silent drop
+h = subprocess.run(base_args, capture_output=True, text=True, check=False)
+assert h.returncode == 0, f"excluded-target human rc={h.returncode} stderr={h.stderr!r}"
+assert "target_excluded" in h.stderr and "localhost" in h.stderr, (
+    f"expected target_excluded warning mentioning localhost on stderr, got: {h.stderr!r}"
+)
+
+# JSON mode: must include target_excluded in warnings[]
+j = subprocess.run([*base_args, "--json"], capture_output=True, text=True, check=False)
+assert j.returncode == 0, f"excluded-target json rc={j.returncode} stderr={j.stderr!r}"
+doc = json.loads(j.stdout)
+assert doc["complete"] is True, doc
+assert doc["hosts"] == [], f"expected 0 hosts after full exclusion, got {doc['hosts']}"
+assert any(
+    w.get("code") == "target_excluded" and w.get("target") == "localhost"
+    for w in doc["warnings"]
+), f"expected target_excluded warning for localhost in JSON warnings[], got: {doc['warnings']}"
+
+# NDJSON mode: must emit a target_excluded warning event
+n = subprocess.run([*base_args, "--ndjson"], capture_output=True, text=True, check=False)
+assert n.returncode == 0, f"excluded-target ndjson rc={n.returncode} stderr={n.stderr!r}"
+events = [json.loads(ln) for ln in n.stdout.splitlines() if ln.strip()]
+warn_events = [e for e in events if e.get("type") == "warning"]
+assert any(
+    w.get("code") == "target_excluded" and w.get("target") == "localhost"
+    for w in warn_events
+), f"expected target_excluded NDJSON warning for localhost, got: {warn_events}"
+
+# Literal IP exclusion warning check as well
+lit = subprocess.run(
+    [
+        bin_path,
+        "127.0.0.1",
+        "-p",
+        "19101",
+        "--mode",
+        "connect",
+        "--timeout",
+        "150",
+        "--exclude",
+        "127.0.0.1",
+        "--json",
+        "--no-banner",
+        "--no-progress",
+        "--no-nmap",
+    ],
+    capture_output=True,
+    text=True,
+    check=False,
+)
+assert lit.returncode == 0, f"excluded literal IP rc={lit.returncode} stderr={lit.stderr!r}"
+lit_doc = json.loads(lit.stdout)
+assert lit_doc["hosts"] == [], lit_doc["hosts"]
+assert any(
+    w.get("code") == "target_excluded" and w.get("target") == "127.0.0.1"
+    for w in lit_doc["warnings"]
+), f"expected target_excluded warning for 127.0.0.1, got: {lit_doc['warnings']}"
+PY
+
+  log "OK E2E excluded-target warning"
+}
+
+e2e_inner() {
+  local bin="$1"
+  [ -x "$bin" ] || die "bloodscan binary is not executable: $bin"
+  require_cmd ip
+  require_cmd nft
+  TMPDIR_NET="$(mktemp -d "${TMPDIR:-/tmp}/bloodscan-e2e.XXXXXX")"
+  install_inner_trap
+  ip link set lo up || die "failed to bring loopback up in rootless netns"
+  run_e2e_formats_and_tee "$bin"
+  run_e2e_s3_dense "$bin"
+  run_e2e_signals "$bin"
+  run_e2e_rate_pacing "$bin"
+  run_e2e_quiet_and_term_dumb "$bin"
+  run_e2e_excluded_target_warning "$bin"
+  log "E2E PASS (formats, -o tee, S3 dense, SIGINT/SIGTERM, --rate, --quiet, TERM=dumb, excluded-target)"
+}
+
 smoke_inner() {
   local bin="$1"
   [ -x "$bin" ] || die "bloodscan binary is not executable: $bin"
@@ -417,8 +1054,22 @@ veth_child() {
   exec python3 "$fixture" --bind "$target" --ports "$ports" --ready-file "$ready"
 }
 
+veth_fallback_or_die() {
+  local bin="$1"
+  local require_veth="$2"
+  local detail="$3"
+  if [ "$require_veth" -eq 1 ]; then
+    die "veth required (--require-veth / CI=true / REQUIRE_VETH=1) but unavailable: $detail"
+  fi
+  printf '[netns] WARNING: veth unavailable, falling back to loopback (%s)\n' "$detail" >&2
+  run_s2_loopback "$bin"
+  log "VETH-SMOKE PASS (WARNING: fallback loopback S2)"
+  return 0
+}
+
 veth_inner() {
   local bin="$1"
+  local require_veth="${2:-0}"
   [ -x "$bin" ] || die "bloodscan binary is not executable: $bin"
   require_cmd ip
   require_cmd unshare
@@ -429,10 +1080,8 @@ veth_inner() {
   if ! ip link add "$VETH_PARENT" type veth peer name "$VETH_PEER" 2>"$TMPDIR_NET/veth.err"; then
     local reason
     reason="$(cat "$TMPDIR_NET/veth.err" 2>/dev/null || true)"
-    log "NOTE: kernel restricts veth inside rootless userns (${reason:-veth creation failed}); falling back to loopback S2 smoke"
-    run_s2_loopback "$bin"
-    log "VETH-SMOKE PASS (fallback loopback S2)"
-    return 0
+    veth_fallback_or_die "$bin" "$require_veth" "${reason:-veth creation failed}"
+    return $?
   fi
   VETH_CREATED=1
 
@@ -445,20 +1094,16 @@ veth_inner() {
     local reason
     reason="$(cat "$TMPDIR_NET/child.err" 2>/dev/null || true)"
     stop_veth
-    log "NOTE: nested rootless network namespace unavailable (${reason:-unshare --net failed}); falling back to loopback S2 smoke"
-    run_s2_loopback "$bin"
-    log "VETH-SMOKE PASS (fallback loopback S2)"
-    return 0
+    veth_fallback_or_die "$bin" "$require_veth" "${reason:-nested unshare --net failed}"
+    return $?
   fi
 
   if ! ip link set "$VETH_PEER" netns "$CHILD_PID" 2>"$TMPDIR_NET/veth-move.err"; then
     local reason
     reason="$(cat "$TMPDIR_NET/veth-move.err" 2>/dev/null || true)"
     stop_veth
-    log "NOTE: kernel restricts moving veth peer into child netns (${reason:-move failed}); falling back to loopback S2 smoke"
-    run_s2_loopback "$bin"
-    log "VETH-SMOKE PASS (fallback loopback S2)"
-    return 0
+    veth_fallback_or_die "$bin" "$require_veth" "${reason:-moving veth peer into child netns failed}"
+    return $?
   fi
 
   ip addr add "$VETH_PARENT_IP" dev "$VETH_PARENT" || die "failed to assign $VETH_PARENT_IP to $VETH_PARENT"
@@ -489,13 +1134,45 @@ cmd_smoke() {
   unshare --user --map-root-user --net bash "$SCRIPT_PATH" __smoke_inner "$bin"
 }
 
-cmd_veth_smoke() {
-  [ "$#" -eq 1 ] || die "usage: $0 veth-smoke <bloodscan_bin>"
+cmd_e2e() {
+  [ "$#" -eq 1 ] || die "usage: $0 e2e <bloodscan_bin>"
   local bin
   bin="$(resolve_bin "$1")"
   preflight_rootless
   require_cmd ip
-  unshare --user --map-root-user --net bash "$SCRIPT_PATH" __veth_inner "$bin"
+  require_cmd nft
+  unshare --user --map-root-user --net bash "$SCRIPT_PATH" __e2e_inner "$bin"
+}
+
+cmd_veth_smoke() {
+  local require_veth=0
+  if [ "${CI:-}" = "true" ] || [ "${CI:-}" = "1" ] || [ "${REQUIRE_VETH:-}" = "1" ] || [ "${REQUIRE_VETH:-}" = "true" ]; then
+    require_veth=1
+  fi
+  local bin_arg=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --require-veth)
+        require_veth=1
+        ;;
+      -*)
+        die "unknown option for veth-smoke: $1 (usage: $0 veth-smoke [--require-veth] <bloodscan_bin>)"
+        ;;
+      *)
+        if [ -n "$bin_arg" ]; then
+          die "usage: $0 veth-smoke [--require-veth] <bloodscan_bin>"
+        fi
+        bin_arg="$1"
+        ;;
+    esac
+    shift
+  done
+  [ -n "$bin_arg" ] || die "usage: $0 veth-smoke [--require-veth] <bloodscan_bin>"
+  local bin
+  bin="$(resolve_bin "$bin_arg")"
+  preflight_rootless
+  require_cmd ip
+  unshare --user --map-root-user --net bash "$SCRIPT_PATH" __veth_inner "$bin" "$require_veth"
 }
 
 main() {
@@ -504,6 +1181,10 @@ main() {
     smoke)
       shift
       cmd_smoke "$@"
+      ;;
+    e2e)
+      shift
+      cmd_e2e "$@"
       ;;
     veth-smoke)
       shift
@@ -514,10 +1195,15 @@ main() {
       [ "$#" -eq 1 ] || die "__smoke_inner expects <bloodscan_bin>"
       smoke_inner "$1"
       ;;
+    __e2e_inner)
+      shift
+      [ "$#" -eq 1 ] || die "__e2e_inner expects <bloodscan_bin>"
+      e2e_inner "$1"
+      ;;
     __veth_inner)
       shift
-      [ "$#" -eq 1 ] || die "__veth_inner expects <bloodscan_bin>"
-      veth_inner "$1"
+      [ "$#" -eq 2 ] || die "__veth_inner expects <bloodscan_bin> <require_veth>"
+      veth_inner "$1" "$2"
       ;;
     __veth_child)
       shift

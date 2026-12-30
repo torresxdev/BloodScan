@@ -147,7 +147,7 @@ jobs:
           if-no-files-found: error
 
   rootless-smoke:
-    name: Rootless fixture smoke (Linux S1/S2/S4/S5)
+    name: Rootless fixture smoke & E2E (Linux)
     needs: checks
     runs-on: ubuntu-latest
     steps:
@@ -177,3 +177,9 @@ jobs:
 
       - name: Run rootless fixture smoke
         run: bash tests/netns.sh smoke ./bloodscan
+
+      - name: Run rootless E2E suite
+        run: bash tests/netns.sh e2e ./bloodscan
+
+      - name: Run rootless veth smoke (strict)
+        run: bash tests/netns.sh veth-smoke --require-veth ./bloodscan

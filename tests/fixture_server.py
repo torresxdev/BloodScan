@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Rootless TCP fixture server with explicit ground-truth output.
 
-Binds a known set of TCP ports on one IPv4 or IPv6 address, publishes
-{"bind": ..., "open_ports": [...]} once all listeners are ready, then sleeps
-until SIGTERM/SIGINT and closes every listener cleanly.
+Binds a known set of TCP ports (comma-separated ports and/or inclusive
+start-end ranges, supporting dense fixtures like S3) on one IPv4 or IPv6
+address, publishes {"bind": ..., "open_ports": [...]} once all listeners are
+ready, then sleeps until SIGTERM/SIGINT and closes every listener cleanly.
 """
 
 from __future__ import annotations
@@ -11,11 +12,22 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import resource
 import signal
 import socket
 import sys
 import time
 from pathlib import Path
+
+
+def _parse_single_port(raw: str) -> int:
+    try:
+        port = int(raw, 10)
+    except ValueError as exc:
+        raise ValueError(f"invalid port token: {raw!r}") from exc
+    if not 1 <= port <= 65535:
+        raise ValueError(f"port out of range: {port}")
+    return port
 
 
 def parse_ports(spec: str) -> list[int]:
@@ -25,19 +37,44 @@ def parse_ports(spec: str) -> list[int]:
         token = raw.strip()
         if not token:
             continue
-        try:
-            port = int(token, 10)
-        except ValueError as exc:
-            raise ValueError(f"invalid port token: {token!r}") from exc
-        if not 1 <= port <= 65535:
-            raise ValueError(f"port out of range: {port}")
-        if port not in seen:
-            seen.add(port)
-            ports.append(port)
+        if "-" in token:
+            parts = token.split("-")
+            if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
+                raise ValueError(f"invalid port range: {token!r}")
+            start = _parse_single_port(parts[0].strip())
+            end = _parse_single_port(parts[1].strip())
+            if start > end:
+                raise ValueError(f"inverted port range: {token!r}")
+            for port in range(start, end + 1):
+                if port not in seen:
+                    seen.add(port)
+                    ports.append(port)
+        else:
+            port = _parse_single_port(token)
+            if port not in seen:
+                seen.add(port)
+                ports.append(port)
     return ports
 
 
+def ensure_nofile_headroom(port_count: int) -> None:
+    needed = port_count + 64
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    except (OSError, ValueError):
+        return
+    if soft >= needed:
+        return
+    target = needed if hard == resource.RLIM_INFINITY else min(hard, needed)
+    if target > soft:
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+        except (OSError, ValueError):
+            pass
+
+
 def open_listeners(bind: str, ports: list[int]) -> tuple[list[socket.socket], list[int]]:
+    ensure_nofile_headroom(len(ports))
     family = socket.AF_INET6 if ":" in bind else socket.AF_INET
     sockets: list[socket.socket] = []
     actual_ports: list[int] = []
@@ -87,7 +124,19 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--ports",
         default="",
-        help="Comma-separated TCP ports to open (empty means S1: all closed)",
+        help="Comma-separated TCP ports or inclusive start-end ranges to open (empty means S1: all closed)",
+    )
+    parser.add_argument(
+        "--dense-count",
+        type=int,
+        default=0,
+        help="Open N consecutive ports starting at --base-port (convenience for S3 dense fixtures)",
+    )
+    parser.add_argument(
+        "--base-port",
+        type=int,
+        default=21001,
+        help="Starting port when --dense-count > 0 (default: 21001)",
     )
     parser.add_argument(
         "--ready-file",
@@ -101,6 +150,19 @@ def main(argv: list[str]) -> int:
     args = parse_args(argv)
     try:
         ports = parse_ports(args.ports)
+        if args.dense_count < 0:
+            raise ValueError("--dense-count must be >= 0")
+        if args.dense_count > 0:
+            end_port = args.base_port + args.dense_count - 1
+            if not (1 <= args.base_port <= 65535 and 1 <= end_port <= 65535):
+                raise ValueError(
+                    f"dense port range out of bounds: {args.base_port}-{end_port}"
+                )
+            seen = set(ports)
+            for port in range(args.base_port, end_port + 1):
+                if port not in seen:
+                    seen.add(port)
+                    ports.append(port)
     except ValueError as exc:
         print(f"fixture_server: {exc}", file=sys.stderr)
         return 2
