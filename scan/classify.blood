@@ -44,7 +44,7 @@ pub fn classify_connect_io(err: std.sys.IoError) -> ConnectAction {
     }
 }
 
-fn test_io(kind: std.sys.IoKind) -> std.sys.IoError {
+priv fn test_io(kind: std.sys.IoKind) -> std.sys.IoError {
     std.sys.IoError { kind: kind, path: "tcp connect" }
 }
 

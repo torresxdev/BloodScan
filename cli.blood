@@ -300,8 +300,8 @@ pub fn parse_cli_result(args: Vec<str>) -> CliParseResult fails { CliError } {
     })
 }
 
-/// Parse and validate BloodScan CLI arguments.
-pub fn parse_cli(args: Vec<str>) -> CliConfig fails { CliError } {
+/// Parse and validate BloodScan CLI arguments (test helper).
+priv fn parse_cli(args: Vec<str>) -> CliConfig fails { CliError } {
     match parse_cli_result(args)? {
         .Run(config) => config,
         .Exit { code, text } => fail CliError {

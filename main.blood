@@ -61,6 +61,16 @@ priv fn write_stream_checked(mut out_file: Option<bloodscan.output.StreamFile>, 
     }
 }
 
+priv fn close_stream_file_checked(move out_file: Option<bloodscan.output.StreamFile>)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    match move out_file {
+        .None => (),
+        .Some(f) => bloodscan.output.StreamFile.close(move f)?,
+    }
+}
+
 priv fn close_stream_file(move out_file: Option<bloodscan.output.StreamFile>) needs { std.sys.Fs } {
     match move out_file {
         .None => (),
@@ -466,6 +476,27 @@ pub fn run_app(args: Vec<str>) -> u8
         }
         err => {
             pb.clear()
+            if cfg.format == .Ndjson {
+                let err_line = bloodscan.output.encode_ndjson_error(
+                    bloodscan.output.DiagnosticEntry {
+                        code: err.code.clone(),
+                        message: err.message.clone(),
+                        target: .None,
+                    },
+                )
+                let wrote_err = try {
+                    write_stdout_checked(err_line)?
+                    write_stream_checked(mut out_file, err_line)?
+                    true
+                } catch {
+                    CallbackStop.BrokenPipe => false,
+                    CallbackStop.FileIo { message } => {
+                        emit_stderr_error("output_write_failed", message)
+                        false
+                    }
+                }
+                let _ = wrote_err
+            }
             close_stream_file(move out_file)
             close_watcher(move watcher_opt)
             emit_stderr_error(err.code, err.message)
@@ -511,7 +542,16 @@ pub fn run_app(args: Vec<str>) -> u8
                 }
             }
         }
-        close_stream_file(move out_file)
+        let close_ok = try {
+            close_stream_file_checked(move out_file)?
+            true
+        } catch {
+            err => {
+                emit_stderr_error("output_write_failed", std.text.show(err))
+                return 1
+            }
+        }
+        let _ = close_ok
         return exit_code
     }
 
@@ -537,7 +577,16 @@ pub fn run_app(args: Vec<str>) -> u8
                 return 1
             }
         }
-        close_stream_file(move out_file)
+        let close_ok = try {
+            close_stream_file_checked(move out_file)?
+            true
+        } catch {
+            err => {
+                emit_stderr_error("output_write_failed", std.text.show(err))
+                return 1
+            }
+        }
+        let _ = close_ok
         return exit_code
     }
 

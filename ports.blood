@@ -181,7 +181,7 @@ pub fn parse_ports(spec: str) -> Vec<u16> fails { PortError } {
 
 /// Compresses a port collection into comma-separated ranges (`22,80-82,443`).
 /// Input order and duplicates are normalized first.
-pub fn compress_port_ranges(ports: [u16]) -> str {
+priv fn compress_port_ranges(ports: [u16]) -> str {
     let sorted: Vec<u16> = []
     for p in ports {
         sorted.push(p)

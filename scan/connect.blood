@@ -138,7 +138,6 @@ pub fn run_connect(
     }
     let timeout_ns = std.u64.saturating_mul(options.timeout_ms, 1_000_000u64)
     let tries = if options.tries < 1 { 1u8 } else { options.tries }
-    let total_probes = std.u64.saturating_mul(host_count, port_count)
     let start_ns = std.sys.Clock.now()
 
     let state = ScanState.new(host_count, port_count, start_ns)
@@ -147,6 +146,7 @@ pub fn run_connect(
     let bc = BackpressureController.new(configured_cap)
     let timers = std.sys.TimerHeap.new()
     let iter = ProbeIter.new(host_count, port_count)
+    let total_probes = iter.total()
     let pending = Vec.new<Probe>()
     let ready = Vec.with_capacity<std.sys.PollEvent>(64)
     let host_counts = Vec.filled(host_count, zero_counts())

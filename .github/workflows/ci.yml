@@ -5,22 +5,38 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   checks:
-    name: Check, test, lint, build (Linux x86-64)
-    runs-on: ubuntu-latest
+    name: Check, test, lint, build (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-x86_64
+          - os: macos-15
+            platform: macos-arm64
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Clang
+      - name: Install Clang (Linux)
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y clang
+
+      - name: Verify Clang (macOS Apple Silicon)
+        if: runner.os == 'macOS'
+        run: |
+          uname -sm
+          clang --version
 
       - name: Install Blood 0.0.26 (SHA-256 verified release tarball)
         run: |
@@ -78,16 +94,60 @@ jobs:
           blood test
           blood lint
           blood build bloodscan.main -o bloodscan
+          file ./bloodscan
+          ls -lh ./bloodscan
+
+      - name: macOS Apple Silicon loopback smoke test
+        if: runner.os == 'macOS'
+        run: |
+          python3 - <<'PY'
+          import json, subprocess, tempfile, time, os
+
+          ready = tempfile.mktemp(prefix="bs-macos-ready-", suffix=".json")
+          srv = subprocess.Popen([
+              "python3", "tests/fixture_server.py",
+              "--bind", "127.0.0.1",
+              "--ports", "19101,19105,19113",
+              "--ready-file", ready,
+          ])
+          try:
+              for _ in range(100):
+                  if os.path.exists(ready) and os.path.getsize(ready) > 0:
+                      break
+                  time.sleep(0.05)
+              raw = subprocess.check_output([
+                  "./bloodscan", "127.0.0.1",
+                  "-p", "19101-19120",
+                  "--json", "--no-banner", "--no-progress",
+              ], text=True)
+              doc = json.loads(raw)
+              assert doc["schema_version"] == 1
+              assert doc["complete"] is True
+              assert doc["engine"] == "connect"
+              h = doc["hosts"][0]
+              assert h["open_ports"] == [19101, 19105, 19113], h
+              assert h["counts"]["open"] == 3, h
+              assert h["counts"]["closed"] == 17, h
+              assert h["counts"]["filtered"] == 0, h
+              syn = subprocess.run(["./bloodscan", "127.0.0.1", "--mode", "syn"], capture_output=True, text=True)
+              assert syn.returncode == 2, syn.returncode
+              print("macOS arm64 smoke PASS:", h["open_ports"], h["counts"])
+          finally:
+              srv.terminate()
+              srv.wait(timeout=5)
+              if os.path.exists(ready):
+                  os.remove(ready)
+          PY
 
       - name: Upload bloodscan binary
         uses: actions/upload-artifact@v4
         with:
-          name: bloodscan
+          name: bloodscan-${{ matrix.platform }}
           path: bloodscan
           if-no-files-found: error
 
   rootless-smoke:
-    name: Rootless fixture smoke (S1/S2/S4/S5)
+    name: Rootless fixture smoke (Linux S1/S2/S4/S5)
     needs: checks
     runs-on: ubuntu-latest
     steps:
@@ -97,7 +157,7 @@ jobs:
       - name: Download bloodscan binary
         uses: actions/download-artifact@v4
         with:
-          name: bloodscan
+          name: bloodscan-linux-x86_64
           path: .
 
       - name: Install nftables and iproute2

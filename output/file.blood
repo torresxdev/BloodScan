@@ -23,7 +23,7 @@ pub fn StreamFile.open(path: str) -> StreamFile needs { std.sys.Fs } fails { std
 }
 
 /// Writes `line` verbatim as one flushed write (callers include the newline).
-pub fn StreamFile.write_line(
+priv fn StreamFile.write_line(
     mut f: StreamFile,
     line: str,
 ) needs { std.sys.Fs } fails { std.sys.IoError } {

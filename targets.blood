@@ -403,7 +403,7 @@ pub fn resolve_targets_with(
     hosts
 }
 
-fn fake_lookup(host: str) -> Vec<str> fails { std.sys.DnsError } {
+priv fn fake_lookup(host: str) -> Vec<str> fails { std.sys.DnsError } {
     if host == "multi.test" {
         ["198.51.100.1", "198.51.100.2", "2001:db8::1"]
     } else if host == "v6.test" {
@@ -417,7 +417,7 @@ fn fake_lookup(host: str) -> Vec<str> fails { std.sys.DnsError } {
     }
 }
 
-fn fake_lookup_result(host: str) -> Result<Vec<str>, std.sys.DnsError> {
+priv fn fake_lookup_result(host: str) -> Result<Vec<str>, std.sys.DnsError> {
     try { fake_lookup(host)? }
 }
 
