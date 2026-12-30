@@ -38,8 +38,8 @@ $BASELINE_BIN -a <target> -n -p 19101 -g -t 1000 --ulimit 5000
 # B2 and B9 (all 65,535 ports)
 $BASELINE_BIN -a <target> -n -r 1-65535 -g -t 1000 --ulimit 5000
 
-# B3 (top 1,000 ports)
-$BASELINE_BIN -a <target> -n --top -g -t 1000 --ulimit 5000
+# B3 (top 1,000 ports; pass the exact same list as B3_TOP1000_SPEC in bench/harness.py)
+$BASELINE_BIN -a <target> -n -p <B3_TOP1000_SPEC> -g -t 1000 --ulimit 5000
 ```
 
 BloodScan argv:
@@ -58,8 +58,9 @@ $BLOODSCAN_BIN <target> -p top1000 --mode connect --timeout 1000 --json --no-ban
 ## Microbench Runner
 
 `bench/microbench.c` is a small C11 runner using `posix_spawn`,
-CLOCK_MONOTONIC_RAW, and `wait4` peak RSS. It redirects child output to
-`/dev/null` and prints a single JSON summary line.
+CLOCK_MONOTONIC_RAW, and `wait4` peak RSS. With `--stdout-file FILE` it captures
+the child's stdout for the accuracy gate on the timed run, redirects stderr to
+`/dev/null`, and prints a single JSON summary line.
 
 Build and sanity-check:
 
@@ -75,7 +76,7 @@ clang -O2 -Wall -Wextra -std=c11 bench/microbench.c -o /tmp/bloodscan-microbench
 | B1 | Startup / launch overhead (T0 loopback, 1 port) | Port 19101 open | 30 |
 | B2 | Full 65,535-port discovery (T0 loopback or T1 veth, S2) | Ports 19101–19105 open | 10 |
 | B3 | Sparse / top-1,000 ports (S2) | Ports 3306, 5432, 6379, 8080, 8443, 27017 open | 30 |
-| B9 | All-filtered 65,535 ports (S4, nftables DROP) | No open ports | 10 |
+| B9 | All-filtered 65,535 ports (S4, nftables DROP) | No open ports | 10 (`--runs N` overrides; record exact n in BENCHMARKS.md) |
 
 Each benchmark starts `tests/fixture_server.py`, verifies the ready JSON before
 scanning, runs 1 warmup per tool, and executes interleaved ABBA blocks.

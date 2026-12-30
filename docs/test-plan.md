@@ -55,7 +55,7 @@ Target states (ground truth defined by fixture config):
 | --- | --- | --- |
 | S1 | all closed | no listeners |
 | S2 | sparse open | e.g. 12 listeners, rest closed |
-| S3 | dense open | synthetic responder with 300+ open ports (checks TIME_WAIT pressure) |
+| S3 | dense open | synthetic responder with 64 open ports in CI e2e (`tests/netns.sh e2e`); 300+ ports in optional C2 stress (checks TIME_WAIT pressure) |
 | S4 | all filtered | nftables DROP rule; functional runs use 1,000 ports or 100–200 ms timeout; full 65,535-port run is benchmark **B9** |
 | S5 | mixed | open + closed + filtered; functional runs use 1,000 ports or 100–200 ms timeout |
 

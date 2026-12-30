@@ -13,6 +13,9 @@ permissions:
 jobs:
   checks:
     name: Check, test, lint, build (${{ matrix.platform }})
+    # Keep pushes/PRs Linux-only to avoid macOS runner queue/minutes;
+    # run the macOS leg on demand with `gh workflow run ci.yml`.
+    if: matrix.os == 'ubuntu-latest' || github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
