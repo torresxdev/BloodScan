@@ -4,7 +4,8 @@ Fast TCP port scanner written in [Blood](https://blood-lang.org): fast port
 discovery first (connect + stateless raw SYN), then Nmap handoff, with a
 long-term post-v1 ambition of broader Nmap-like coverage.
 
-Status: bootstrapping (Stage 0 done; Stage 0.5 feasibility spike next).
+Status: Stage 0.5 feasibility spike **GO** (see [BENCHMARKS.md](BENCHMARKS.md));
+starting **Stage 1 (v0.1 Connect engine)**.
 Documentation lives in [docs/](docs/README.md):
 [CLI & output schema](docs/schema.md),
 [implementation plan](docs/implementation-plan.md),

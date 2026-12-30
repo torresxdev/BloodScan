@@ -177,29 +177,29 @@ Shared abstractions:
 - `blood new`, toolchain pinned to `0.0.26`, gates verified, docs and banner
   assets written, initial commit pushed (`b62bc5e`).
 
-### Stage 0.5 — Feasibility spike (1–2 days, throwaway code)
+### Stage 0.5 — Feasibility spike (done — GO)
 
-Validate the assumptions the whole plan depends on before building it:
+All 4 assumptions validated in isolated scratch packages (see
+[BENCHMARKS.md](../BENCHMARKS.md)):
 
-1. Minimal connect scanner (~100 lines) with `std.sys.Net.connect_start` +
-   `std.sys.Poll.wait_timers`, 65,535 ports on loopback, measured against the
-   baseline.
-2. `std.sim.NetEnv`: confirm `SimNet` can force refusals, timeouts and delays
-   for `connect_start`.
-3. FFI: `blood build` compiles and links a trivial `csrc/*.c` function through
-   an `extern service`, with and without the capability set via `setcap`.
-4. Measure the cost of `Poll.wait` returning at most `POLL_BATCH = 64` events.
+1. **Connect 65k loopback vs baseline (`baseline 2.4.1`, ABBA × 6, `c=4096, t=1000`):**
+   `1,157.8 ms` median vs `2,376.2 ms` (**`0.487×` — 2.05× faster**), peak RSS
+   **`2.1 MB`** vs `308.9 MB` (`147×` lower), binary **`412.7 KiB`** vs `4.39 MB`,
+   100 % accuracy on 5 fixture ports.
+2. **`std.sim.NetEnv`:** `29/29` tests passing in `0.56 s` wall time covering
+   open (immediate + delayed), `ECONNREFUSED`, filtered timeout/partition with
+   `SimClock`, IPv6 `::1`, and `EMFILE`/`EADDRNOTAVAIL` via a thin forwarding
+   `Net.Faults` test layer.
+3. **C FFI + raw L3 + cap drop:** `blood build` links `csrc/raw_probe.c` cleanly
+   (`163.9 KiB`, `libc`-only, zero `libcap`); `AF_INET/SOCK_RAW/IPPROTO_RAW` +
+   `IP_HDRINCL` succeeds in rootless netns (`unshare --user --map-root-user --net`),
+   clears bit 13 (`CAP_NET_RAW`) via `SYS_capget`/`SYS_capset`, and fails with
+   `EPERM` immediately after drop.
+4. **`POLL_BATCH`:** `std.sys.Poll.batch_capacity()` on Linux is **`512`**
+   (`epoll_wait_512`), scanning 65,535 ports in **128 `poll_wait` calls** — no
+   custom `PollBackend` FFI seam required for Stage 1.
 
-Go / no-go:
-
-- Spike `≤ 1.15×` baseline wall time on loopback → **go** directly to Stage 1
-  with `std.sys.Poll`.
-- Spike `1.15×–1.5×` baseline → **profile first** before Stage 1; if the
-  64-event batch is the bottleneck, add a narrow `PollBackend` seam (Live =
-  `std.os.EpollSys` with `EpollEvents512`, Sim = `SimPoll`) and record the
-  decision in this plan.
-- Spike `> 1.5×` baseline → **no-go**; rethink the connect engine architecture
-  before starting Stage 1.
+**Verdict: GO directly to Stage 1 with Host-pure `std.sys.Poll`.**
 
 ### Stage 1 — v0.1 Connect engine (Host-pure)
 
@@ -403,10 +403,11 @@ never interleave. Cleared on completion.
 
 ## 12. Immediate Next Steps
 
-1. Commit the updated docs.
-2. Run the Stage 0.5 spike and record the go/no-go result here.
-3. Start Stage 1 with `sysinfo.blood`, CLI, targets/ports, and the
-   `NetEnv`-tested connect engine; set up CI on the first PR.
+1. Start **Stage 1 (v0.1 Connect engine)**: `sysinfo.blood`, `ports.blood`,
+   `targets.blood`, `cli.blood`, `scan/` (`plan`, `classify`, `state`,
+   `limiter`, `connect`), `output/` (`human`, `json`, `file`, `progress`),
+   `main.blood`, rootless netns fixtures, CI, and first `BENCHMARKS.md` v0.1
+   baseline.
 
 ## 13. Post-v1 Direction
 
