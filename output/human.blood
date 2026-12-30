@@ -132,3 +132,17 @@ test "format host summary matches schema" {
     assert format_host_summary(v6, v6_counts, 2100, "connect", false)
         == "# dead:beef::1: 1 open, 65534 closed, 0 filtered, 0 unknown (2.10 s, connect)\n"
 }
+
+test "format host summary marks interrupted unfinished host with unknown count" {
+    let ip = std.sys.IpAddr.parse("10.255.255.1")?
+    let partial = bloodscan.scan.HostCounts {
+        scanned: 200,
+        open: 0,
+        closed: 0,
+        filtered: 0,
+        unknown: 200,
+    }
+    assert format_host_summary(ip, partial, 250, "connect", true)
+        == "# 10.255.255.1: 0 open, 0 closed, 0 filtered, 200 unknown (0.25 s, connect) [interrupted]\n"
+    assert !format_host_summary(ip, partial, 250, "connect", false).contains("[interrupted]")
+}

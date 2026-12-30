@@ -14,6 +14,20 @@ pub struct ResolvedHost {
     pub hostnames: Vec<str>,
 }
 
+/// A non-fatal warning produced while resolving or filtering targets.
+@derive(std.Eq, std.Show)
+pub struct TargetWarning {
+    pub code: str,
+    pub token: str,
+    pub message: str,
+}
+
+/// Resolved scan hosts together with non-fatal warnings (e.g. excluded targets).
+pub struct ResolvedTargets {
+    pub hosts: Vec<ResolvedHost>,
+    pub warnings: Vec<TargetWarning>,
+}
+
 @derive(Copy)
 struct Ipv4Range {
     start: u32,
@@ -268,28 +282,30 @@ fn push_address(
     seen.insert(ip, index)
 }
 
-/// Resolve raw CLI target and exclusion lists using a live DNS service.
+/// Resolve raw CLI target and exclusion lists using a live DNS service,
+/// returning both resolved hosts and any non-fatal exclusion warnings.
 pub fn resolve_targets(
     raw_targets: [str],
     exclude_specs: [str],
     max_targets: u64,
     all_addresses: bool,
-) -> Vec<ResolvedHost> needs { std.sys.Dns } fails { TargetError } {
+) -> ResolvedTargets needs { std.sys.Dns } fails { TargetError } {
     resolve_targets_with(raw_targets, exclude_specs, max_targets, all_addresses) { host =>
         try { std.sys.Dns.resolve(host)? }
     }?
 }
 
-/// Pure, injectable target resolver for deterministic unit tests.
+/// Pure, injectable target resolver returning both hosts and non-fatal warnings.
 pub fn resolve_targets_with(
     raw_targets: [str],
     exclude_specs: [str],
     max_targets: u64,
     all_addresses: bool,
     lookup: str -> Result<Vec<str>, std.sys.DnsError>,
-) -> Vec<ResolvedHost> fails { TargetError } {
+) -> ResolvedTargets fails { TargetError } {
     let rules = parse_excludes(exclude_specs)?
     let hosts = Vec.new<ResolvedHost>()
+    let warnings = Vec.new<TargetWarning>()
     let seen = Map.new<std.sys.IpAddr, u64>()
     for raw in raw_targets {
         for part in raw.split(",") {
@@ -311,6 +327,14 @@ pub fn resolve_targets_with(
                 }
                 let cidr = parse_v4_cidr(token)?
                 let kept = subtract_ranges(cidr.start, cidr.end, rules.v4)
+                if kept.is_empty() {
+                    warnings.push(TargetWarning {
+                        code: "target_excluded",
+                        token: token.clone(),
+                        message: "all addresses in target '$token' were excluded",
+                    })
+                    continue
+                }
                 if range_count(kept) > max_targets {
                     fail cap_exceeded(token, max_targets)
                 }
@@ -327,7 +351,13 @@ pub fn resolve_targets_with(
             }
             let parsed = parse_ip_literal(token)
             if parsed is .Some(ip) {
-                if !is_excluded(ip, rules) {
+                if is_excluded(ip, rules) {
+                    warnings.push(TargetWarning {
+                        code: "target_excluded",
+                        token: token.clone(),
+                        message: "target '$token' was excluded",
+                    })
+                } else {
                     push_address(mut hosts, mut seen, ip, "", false, token, max_targets)?
                 }
                 continue
@@ -366,6 +396,11 @@ pub fn resolve_targets_with(
                 }
             }
             if addresses.is_empty() {
+                warnings.push(TargetWarning {
+                    code: "target_excluded",
+                    token: token.clone(),
+                    message: "all resolved addresses for hostname '$token' were excluded",
+                })
                 continue
             }
             if all_addresses {
@@ -400,7 +435,10 @@ pub fn resolve_targets_with(
             }
         }
     }
-    hosts
+    ResolvedTargets {
+        hosts: hosts,
+        warnings: warnings,
+    }
 }
 
 priv fn fake_lookup(host: str) -> Vec<str> fails { std.sys.DnsError } {
@@ -424,7 +462,7 @@ priv fn fake_lookup_result(host: str) -> Result<Vec<str>, std.sys.DnsError> {
 test "resolves ipv4 and ipv6 literals in order" {
     let hosts = resolve_targets_with(["192.0.2.1", "2001:db8::1"], [], 10, false) { host =>
         fake_lookup_result(host)
-    }?
+    }?.hosts
     assert hosts.len() == 2
     assert hosts[0].ip.text() == "192.0.2.1"
     assert hosts[0].hostnames.len() == 0
@@ -438,7 +476,7 @@ test "splits comma lists and deduplicates preserving input order" {
         [],
         10,
         false,
-    ) { host => fake_lookup_result(host) }?
+    ) { host => fake_lookup_result(host) }?.hosts
     assert hosts.len() == 3
     assert hosts[0].ip.text() == "192.0.2.3"
     assert hosts[1].ip.text() == "192.0.2.1"
@@ -448,7 +486,7 @@ test "splits comma lists and deduplicates preserving input order" {
 test "normalizes IPv4 CIDR host bits" {
     let hosts = resolve_targets_with(["192.168.1.5/30"], [], 10, false) { host =>
         fake_lookup_result(host)
-    }?
+    }?.hosts
     assert hosts.len() == 4
     assert hosts[0].ip.text() == "192.168.1.4"
     assert hosts[1].ip.text() == "192.168.1.5"
@@ -459,7 +497,7 @@ test "normalizes IPv4 CIDR host bits" {
 test "supports /31 and /32 CIDRs" {
     let hosts = resolve_targets_with(["10.0.0.9/31,10.0.0.9/32"], [], 10, false) { host =>
         fake_lookup_result(host)
-    }?
+    }?.hosts
     assert hosts.len() == 2
     assert hosts[0].ip.text() == "10.0.0.8"
     assert hosts[1].ip.text() == "10.0.0.9"
@@ -533,20 +571,20 @@ test "enforces max_targets exactly" {
     assert shifted == "target_cap_exceeded"
     let exact = resolve_targets_with(["192.168.0.0/24"], [], 256, false) { host =>
         fake_lookup_result(host)
-    }?
+    }?.hosts
     assert exact.len() == 256
 }
 
 test "applies exclusions before expansion and cap counting" {
     let hosts = resolve_targets_with(["10.0.0.0/30"], ["10.0.0.0/31"], 2, false) { host =>
         fake_lookup_result(host)
-    }?
+    }?.hosts
     assert hosts.len() == 2
     assert hosts[0].ip.text() == "10.0.0.2"
     assert hosts[1].ip.text() == "10.0.0.3"
     let single = resolve_targets_with(["10.0.0.0/30"], ["10.0.0.2"], 10, false) { host =>
         fake_lookup_result(host)
-    }?
+    }?.hosts
     assert single.len() == 3
     assert single[0].ip.text() == "10.0.0.0"
     assert single[1].ip.text() == "10.0.0.1"
@@ -556,11 +594,11 @@ test "applies exclusions before expansion and cap counting" {
 test "fully excluded huge CIDR expands to nothing" {
     let hosts = resolve_targets_with(["0.0.0.0/0"], ["0.0.0.0/0"], 10, false) { host =>
         fake_lookup_result(host)
-    }?
+    }?.hosts
     assert hosts.len() == 0
     let excluded = resolve_targets_with(["10.0.0.0/8"], ["10.0.0.0/8"], 10, false) { host =>
         fake_lookup_result(host)
-    }?
+    }?.hosts
     assert excluded.len() == 0
 }
 
@@ -570,7 +608,7 @@ test "excludes IPv6 literals and deduplicates merged exclusions" {
         ["2001:db8::1"],
         10,
         false,
-    ) { host => fake_lookup_result(host) }?
+    ) { host => fake_lookup_result(host) }?.hosts
     assert hosts.len() == 1
     assert hosts[0].ip.text() == "2001:db8::2"
     let empty = resolve_targets_with(
@@ -578,7 +616,7 @@ test "excludes IPv6 literals and deduplicates merged exclusions" {
         ["10.0.0.1/32", "10.0.0.0/31", "10.0.0.2/31"],
         10,
         false,
-    ) { host => fake_lookup_result(host) }?
+    ) { host => fake_lookup_result(host) }?.hosts
     assert empty.len() == 0
 }
 
@@ -595,14 +633,14 @@ test "rejects hostnames in exclusions" {
 test "default hostname selection prefers first IPv4 then first IPv6" {
     let multi = resolve_targets_with(["multi.test"], [], 10, false) { host =>
         fake_lookup_result(host)
-    }?
+    }?.hosts
     assert multi.len() == 1
     assert multi[0].ip.text() == "198.51.100.1"
     assert multi[0].hostnames.len() == 1
     assert multi[0].hostnames[0] == "multi.test"
     let v6 = resolve_targets_with(["v6.test"], [], 10, false) { host =>
         fake_lookup_result(host)
-    }?
+    }?.hosts
     assert v6.len() == 1
     assert v6[0].ip.text() == "2001:db8::1"
     assert v6[0].hostnames[0] == "v6.test"
@@ -611,7 +649,7 @@ test "default hostname selection prefers first IPv4 then first IPv6" {
 test "all_addresses keeps every unique A and AAAA in order" {
     let hosts = resolve_targets_with(["multi.test"], [], 10, true) { host =>
         fake_lookup_result(host)
-    }?
+    }?.hosts
     assert hosts.len() == 3
     assert hosts[0].ip.text() == "198.51.100.1"
     assert hosts[1].ip.text() == "198.51.100.2"
@@ -627,7 +665,7 @@ test "merges hostnames resolving to the same address" {
         [],
         10,
         false,
-    ) { host => fake_lookup_result(host) }?
+    ) { host => fake_lookup_result(host) }?.hosts
     assert hosts.len() == 1
     assert hosts[0].ip.text() == "10.0.0.5"
     assert hosts[0].hostnames.len() == 2
@@ -641,7 +679,7 @@ test "filters excluded resolved addresses before selection" {
         ["198.51.100.1"],
         10,
         false,
-    ) { host => fake_lookup_result(host) }?
+    ) { host => fake_lookup_result(host) }?.hosts
     assert hosts.len() == 1
     assert hosts[0].ip.text() == "198.51.100.2"
 }
@@ -666,12 +704,62 @@ test "fails with resolve_failed on unresolved or empty lookups" {
 test "resolves hostnames through the injected DNS service" {
     provide { std.sys.Dns.Memory } {
         std.sys.DnsTable.set("example.test", ["203.0.113.9", "203.0.113.10"])
-        let hosts = resolve_targets(["example.test"], [], 4, false)?
+        let hosts = resolve_targets(["example.test"], [], 4, false)?.hosts
         assert hosts.len() == 1
         assert hosts[0].ip.text() == "203.0.113.9"
         assert hosts[0].hostnames[0] == "example.test"
-        let all = resolve_targets(["example.test"], [], 4, true)?
+        let all = resolve_targets(["example.test"], [], 4, true)?.hosts
         assert all.len() == 2
         assert all[1].ip.text() == "203.0.113.10"
     }
+}
+
+test "warns when all resolved addresses of a hostname are excluded" {
+    let single_excluded = resolve_targets_with(
+        ["one.test"],
+        ["10.0.0.5"],
+        10,
+        false,
+    ) { host => fake_lookup_result(host) }?
+    assert single_excluded.hosts.is_empty()
+    assert single_excluded.warnings.len() == 1
+    assert single_excluded.warnings[0].code == "target_excluded"
+    assert single_excluded.warnings[0].token == "one.test"
+    assert single_excluded.warnings[0].message.contains("one.test")
+
+    let multi_all_excluded = resolve_targets_with(
+        ["multi.test"],
+        ["198.51.100.0/24", "2001:db8::1"],
+        10,
+        true,
+    ) { host => fake_lookup_result(host) }?
+    assert multi_all_excluded.hosts.is_empty()
+    assert multi_all_excluded.warnings.len() == 1
+    assert multi_all_excluded.warnings[0].code == "target_excluded"
+    assert multi_all_excluded.warnings[0].token == "multi.test"
+
+    // Partial exclusion keeps remaining addresses with no warning.
+    let partial = resolve_targets_with(
+        ["multi.test"],
+        ["198.51.100.1"],
+        10,
+        false,
+    ) { host => fake_lookup_result(host) }?
+    assert partial.hosts.len() == 1
+    assert partial.hosts[0].ip.text() == "198.51.100.2"
+    assert partial.warnings.is_empty()
+
+    // Excluded IP literal and fully excluded CIDR also warn.
+    let literal = resolve_targets_with(
+        ["127.0.0.1", "10.0.0.0/30"],
+        ["127.0.0.1", "10.0.0.0/30"],
+        10,
+        false,
+    ) { host => fake_lookup_result(host) }?
+    assert literal.hosts.is_empty()
+    assert literal.warnings.len() == 2
+    assert literal.warnings[0].code == "target_excluded"
+    assert literal.warnings[0].token == "127.0.0.1"
+    assert literal.warnings[1].code == "target_excluded"
+    assert literal.warnings[1].token == "10.0.0.0/30"
 }

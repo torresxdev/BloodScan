@@ -185,6 +185,13 @@ priv fn check_conntrack_warning(eff_conc: u64) -> Option<bloodscan.output.Diagno
     }
 }
 
+priv fn is_dumb_term() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("TERM") is .Some(term) {
+        return term == "dumb" || term.is_empty()
+    }
+    false
+}
+
 priv fn is_color_enabled(cfg: CliConfig) -> bool needs { std.sys.Env, std.sys.Stdio } {
     if cfg.mono {
         return false
@@ -192,10 +199,28 @@ priv fn is_color_enabled(cfg: CliConfig) -> bool needs { std.sys.Env, std.sys.St
     if std.sys.Env.var("NO_COLOR") is .Some(_) {
         return false
     }
+    if is_dumb_term() {
+        return false
+    }
     std.sys.Stdio.is_tty(1)
 }
 
 pub fn run_app(args: Vec<str>) -> u8
+    needs {
+        std.sys.Env,
+        std.sys.Stdio,
+        std.sys.Fs,
+        std.sys.Dns,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Clock,
+        std.sys.Signals,
+    }
+{
+    run_app_with_signal_fd(args, .None)
+}
+
+priv fn run_app_with_signal_fd(args: Vec<str>, override_signal_fd: Option<i32>) -> u8
     needs {
         std.sys.Env,
         std.sys.Stdio,
@@ -232,7 +257,7 @@ pub fn run_app(args: Vec<str>) -> u8
         }
     }
 
-    let resolved = try {
+    let resolved_targets = try {
         resolve_targets(cfg.targets, cfg.excludes, cfg.max_targets, cfg.all_addresses)?
     } catch {
         err => {
@@ -243,6 +268,7 @@ pub fn run_app(args: Vec<str>) -> u8
             return 2
         }
     }
+    let resolved = resolved_targets.hosts
 
     let nofile_soft = read_nofile_soft()
     let port_range_size = read_ephemeral_range()
@@ -270,6 +296,13 @@ pub fn run_app(args: Vec<str>) -> u8
     }
 
     let warnings = Vec.new<bloodscan.output.DiagnosticEntry>()
+    for tw in resolved_targets.warnings {
+        warnings.push(bloodscan.output.DiagnosticEntry {
+            code: tw.code.clone(),
+            message: tw.message.clone(),
+            target: .Some(tw.token.clone()),
+        })
+    }
     if was_capped {
         warnings.push(bloodscan.output.DiagnosticEntry {
             code: "concurrency_capped",
@@ -314,7 +347,7 @@ pub fn run_app(args: Vec<str>) -> u8
     let use_color = is_color_enabled(cfg)
     let stderr_tty = std.sys.Stdio.is_tty(2)
     let pb = bloodscan.output.ProgressBar.new(
-        cfg.format == .Human && stderr_tty && !cfg.quiet && !cfg.no_progress,
+        cfg.format == .Human && stderr_tty && !is_dumb_term() && !cfg.quiet && !cfg.no_progress,
     )
     let ndjson_progress = cfg.format == .Ndjson && !cfg.quiet && !cfg.no_progress
     let last_ndjson_progress_ns: u64 = 0
@@ -358,13 +391,20 @@ pub fn run_app(args: Vec<str>) -> u8
         }
     }
 
-    let watcher_opt: Option<std.sys.SignalWatcher> = try {
-        let w = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
-        .Some(move w)
-    } catch {
-        std.sys.IoError { .. } => .None,
+    let watcher_opt: Option<std.sys.SignalWatcher> = if override_signal_fd.is_some() {
+        .None
+    } else {
+        try {
+            let w = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+            .Some(move w)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
     }
-    let signal_fd = watcher_poll_fd(watcher_opt)
+    let signal_fd: Option<i32> = match override_signal_fd {
+        .Some(fd) => .Some(fd),
+        .None => watcher_poll_fd(watcher_opt),
+    }
 
     let host_done_emitted = Vec.filled<bool>(scan_targets.len(), false)
     let plan = bloodscan.scan.ScanPlan {
@@ -395,7 +435,7 @@ pub fn run_app(args: Vec<str>) -> u8
                         write_stream_checked(mut out_file, line)?
                     }
                 }
-                .HostDone { host_idx, ip, counts, duration_ms } => {
+                .HostDone { host_idx, ip, counts, duration_ms, interrupted } => {
                     host_done_emitted[host_idx] = true
                     if cfg.format == .Human {
                         pb.clear()
@@ -404,7 +444,7 @@ pub fn run_app(args: Vec<str>) -> u8
                             counts,
                             duration_ms,
                             ENGINE_NAME,
-                            false,
+                            interrupted,
                         )
                         write_stdout_checked(line)?
                         write_stream_checked(mut out_file, line)?
@@ -709,5 +749,139 @@ test "run_app scans loopback in json mode" {
             assert out.contains("\"open_ports\":[$port]")
             assert out.contains("\"complete\":true")
         }
+    }
+}
+
+test "is_color_enabled disables color for TERM=dumb, NO_COLOR, mono, and non-TTY" {
+    let normal_cfg = match parse_cli_result(["127.0.0.1"])? {
+        .Run(c) => c,
+        .Exit { .. } => {
+            assert false
+            return
+        }
+    }
+    let mono_cfg = match parse_cli_result(["127.0.0.1", "--mono"])? {
+        .Run(c) => c,
+        .Exit { .. } => {
+            assert false
+            return
+        }
+    }
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Env.Test.set("TERM", "xterm-256color")
+        assert is_color_enabled(normal_cfg)
+        assert !is_color_enabled(mono_cfg)
+
+        std.sys.Env.Test.set("TERM", "dumb")
+        assert !is_color_enabled(normal_cfg)
+
+        std.sys.Env.Test.set("TERM", "")
+        assert !is_color_enabled(normal_cfg)
+
+        std.sys.Env.Test.set("TERM", "xterm-256color")
+        std.sys.Env.Test.set("NO_COLOR", "1")
+        assert !is_color_enabled(normal_cfg)
+
+        std.sys.Env.Test.unset("NO_COLOR")
+        std.sys.Stdio.Capture.set_tty(false)
+        assert !is_color_enabled(normal_cfg)
+    }
+}
+
+test "run_app emits target_excluded warning in human, json, and ndjson modes" {
+    provide { std.sys.Host } {
+        provide { std.sys.Dns.Memory, std.sys.Stdio.Capture } {
+            std.sys.DnsTable.set("drop.test", ["198.51.100.7"])
+
+            let rc_human = run_app([
+                "drop.test",
+                "-p",
+                "80",
+                "--exclude",
+                "198.51.100.7",
+                "--no-banner",
+                "--no-progress",
+            ])
+            assert rc_human == 0
+            let stderr_human = std.sys.Stdio.Capture.stderr_text()?
+            assert stderr_human.contains("target_excluded")
+            assert stderr_human.contains("drop.test")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let rc_json = run_app([
+                "drop.test",
+                "-p",
+                "80",
+                "--exclude",
+                "198.51.100.7",
+                "--json",
+                "--no-banner",
+                "--no-progress",
+            ])
+            assert rc_json == 0
+            let out_json = std.sys.Stdio.Capture.stdout_text()?
+            assert out_json.contains("\"code\":\"target_excluded\"")
+            assert out_json.contains("\"target\":\"drop.test\"")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let rc_ndjson = run_app([
+                "drop.test",
+                "-p",
+                "80",
+                "--exclude",
+                "198.51.100.7",
+                "--ndjson",
+                "--no-banner",
+                "--no-progress",
+            ])
+            assert rc_ndjson == 0
+            let out_ndjson = std.sys.Stdio.Capture.stdout_text()?
+            assert out_ndjson.contains("\"type\":\"warning\"")
+            assert out_ndjson.contains("\"code\":\"target_excluded\"")
+            assert out_ndjson.contains("\"target\":\"drop.test\"")
+        }
+    }
+}
+
+test "run_app marks interrupted host summary in human mode" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.MemFs,
+        std.sys.Dns.Memory,
+        std.sys.Signals.Test,
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.SimTapeStore,
+        std.sim.NetEnv,
+    } {
+        std.sim.Env.seed(42u64)
+        let (signal_client, signal_server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move signal_client)
+        defer std.sys.Net.close_quiet(move signal_server)
+        let signal_raw = signal_client.borrow().raw_fd()
+        let msg: [u8; 1] = b"x"
+        let _ = std.sys.Net.send(signal_server, msg)?
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 1_000_000_000u64 })
+
+        let rc = run_app_with_signal_fd(
+            [
+                "10.255.255.1",
+                "-p",
+                "1-20",
+                "--timeout",
+                "1000",
+                "--no-banner",
+                "--no-progress",
+            ],
+            .Some(signal_raw),
+        )
+        assert rc == 130
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("# 10.255.255.1: 0 open, 0 closed, 0 filtered, 20 unknown")
+        assert out.contains("[interrupted]")
     }
 }

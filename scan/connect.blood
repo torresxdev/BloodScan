@@ -3,7 +3,13 @@ namespace bloodscan.scan
 /// Events emitted by the connect engine as a scan progresses.
 pub enum ConnectEvent {
     OpenPort { host_idx: u64, ip: std.sys.IpAddr, port: u16 },
-    HostDone { host_idx: u64, ip: std.sys.IpAddr, counts: HostCounts, duration_ms: u64 },
+    HostDone {
+        host_idx: u64,
+        ip: std.sys.IpAddr,
+        counts: HostCounts,
+        duration_ms: u64,
+        interrupted: bool,
+    },
     Progress { done: u64, total: u64, open: u64, pps: u64 },
     Warning { code: str, message: str, target: Option<str> },
 }
@@ -191,6 +197,7 @@ pub fn run_connect(
                 ip: targets[hi].ip,
                 counts: counts,
                 duration_ms: 0u64,
+                interrupted: false,
             })?
             host_done[hi] = true
             hi += 1
@@ -278,6 +285,7 @@ pub fn run_connect(
                                     ip: ip,
                                     counts: c,
                                     duration_ms: elapsed_ms(now_ns, start_ns),
+                                    interrupted: false,
                                 })?
                             }
                         },
@@ -349,6 +357,7 @@ pub fn run_connect(
                                     ip: ip,
                                     counts: c,
                                     duration_ms: elapsed_ms(now_ns, start_ns),
+                                    interrupted: false,
                                 })?
                             }
                         },
@@ -366,6 +375,7 @@ pub fn run_connect(
                                     ip: ip,
                                     counts: c,
                                     duration_ms: elapsed_ms(now_ns, start_ns),
+                                    interrupted: false,
                                 })?
                             }
                         },
@@ -473,6 +483,7 @@ pub fn run_connect(
                         ip: targets[hi].ip,
                         counts: c,
                         duration_ms: elapsed_ms(event_now, start_ns),
+                        interrupted: true,
                     })?
                 }
                 hi += 1
@@ -530,6 +541,7 @@ pub fn run_connect(
                                     ip: targets[host_idx].ip,
                                     counts: c,
                                     duration_ms: elapsed_ms(event_now, start_ns),
+                                    interrupted: false,
                                 })?
                             }
                         }
@@ -584,6 +596,7 @@ pub fn run_connect(
                                 ip: ip,
                                 counts: c,
                                 duration_ms: elapsed_ms(event_now, start_ns),
+                                interrupted: false,
                             })?
                         }
                     },
@@ -612,6 +625,7 @@ pub fn run_connect(
                                             ip: ip,
                                             counts: c,
                                             duration_ms: elapsed_ms(event_now, start_ns),
+                                            interrupted: false,
                                         })?
                                     }
                                 },
@@ -629,6 +643,7 @@ pub fn run_connect(
                                             ip: ip,
                                             counts: c,
                                             duration_ms: elapsed_ms(event_now, start_ns),
+                                            interrupted: false,
                                         })?
                                     }
                                 },
@@ -761,12 +776,13 @@ test "connect scans an immediately connected open port" {
                     assert port == 18080
                     open_events += 1
                 },
-                .HostDone { host_idx, ip: ev_ip, counts, duration_ms } => {
+                .HostDone { host_idx, ip: ev_ip, counts, duration_ms, interrupted } => {
                     assert host_idx == 0
                     assert ev_ip == ip
                     assert counts.open == 1
                     assert counts.scanned == 1
                     assert duration_ms == 0
+                    assert !interrupted
                     host_done_events += 1
                 },
                 .Progress { .. } => (),
@@ -1384,9 +1400,10 @@ test "connect interrupt finalizes unknown ports and closes in-flight fds" {
         let host_done_events: u64 = 0
         for ev in events {
             match ev {
-                .HostDone { counts, .. } => {
+                .HostDone { counts, interrupted, .. } => {
                     assert counts.unknown == 2
                     assert counts.scanned == 2
+                    assert interrupted
                     host_done_events += 1
                 },
                 .OpenPort { .. } => assert false,
@@ -1496,6 +1513,80 @@ test "connect propagates callback failure and cleans up active fds" {
         assert caught == 42
         assert events.len() >= 1
         assert std.sim.NetCtrl.open_socket_count() == 1
+        assert std.sim.NetCtrl.live_pollers().len() == 0
+    }
+}
+
+test "connect multi-host interrupt marks only unfinished hosts interrupted" {
+    provide {
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.SimTapeStore,
+        std.sim.NetEnv,
+    } {
+        std.sim.Env.seed(13u64)
+        let (signal_client, signal_server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move signal_client)
+        defer std.sys.Net.close_quiet(move signal_server)
+        let signal_raw = signal_client.borrow().raw_fd()
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 50_000_000u64 })
+        let ip0 = std.sys.IpAddr.parse("127.0.0.1")?
+        let ip1 = std.sys.IpAddr.parse("127.0.0.2")?
+        let targets = Vec.with_capacity<ScanTarget>(2)
+        targets.push(ScanTarget {
+            ip: ip0,
+            link: "loopback",
+            hostnames: [],
+        })
+        targets.push(ScanTarget {
+            ip: ip1,
+            link: "loopback",
+            hostnames: [],
+        })
+        let plan = ScanPlan {
+            targets: targets,
+            ports: [18410u16],
+            options: ScanOptions {
+                timeout_ms: 5000,
+                tries: 1,
+                concurrency: 1,
+                rate_pps: 0,
+            },
+        }
+        let events: Vec<ConnectEvent> = Vec.new()
+        let outcome = run_connect(plan, .Some(signal_raw), { ev => {
+            if ev is .HostDone { host_idx: 0, .. } {
+                let msg: [u8; 1] = b"x"
+                let _ = (try std.sys.Net.send(signal_server, msg)).is_ok()
+            }
+            events.push(ev.clone())
+        } })?
+        assert !outcome.complete
+        assert outcome.interrupted
+        let saw_h0 = false
+        let saw_h1 = false
+        for ev in events {
+            match ev {
+                .HostDone { host_idx, counts, interrupted, .. } => {
+                    if host_idx == 0 {
+                        assert !interrupted
+                        assert counts.closed == 1
+                        assert counts.unknown == 0
+                        saw_h0 = true
+                    } else {
+                        assert host_idx == 1
+                        assert interrupted
+                        assert counts.unknown == 1
+                        saw_h1 = true
+                    }
+                },
+                .OpenPort { .. } => assert false,
+                .Progress { .. } => (),
+                .Warning { .. } => assert false,
+            }
+        }
+        assert saw_h0 && saw_h1
+        assert std.sim.NetCtrl.open_socket_count() == 2
         assert std.sim.NetCtrl.live_pollers().len() == 0
     }
 }
