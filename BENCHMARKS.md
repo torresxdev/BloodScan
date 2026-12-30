@@ -16,7 +16,8 @@ verbatim with exact hardware, kernel, toolchain, and baseline hashes.
 | Blood toolchain | `blood 0.0.26 (#9278c48e, store vintage #33f2e756)` |
 | C compiler | `clang version 22.1.8 (Fedora 22.1.8-4.fc44)` |
 | Sysctls / limits | `ip_local_port_range = 32768 60999`, `nf_conntrack_max = 262144`, `ulimit -n = 1048576` |
-| Baseline binary (Stage 0.5 local) | `$HOME/.cargo/bin/baseline` (`2.4.1`, SHA-256 `45094252eba821d358fe3cd5ec1431d992567c9a190c976da2b72816ee486732`, `4,493,712` bytes) |
+| Baseline binary (pinned `4.0.1`) | `$HOME/.cargo/bin/baseline` (`4.0.1`, SHA-256 `8d61cd616407d7963b0567cd4b02433bc1e3f8bef724931d6770b3751148d240`, `6,663,656` bytes) |
+| Previous local baseline (Stage 0.5 / initial v0.1) | `baseline 2.4.1` (SHA-256 `45094252eba821d358fe3cd5ec1431d992567c9a190c976da2b72816ee486732`, `4,493,712` bytes) |
 
 ---
 
@@ -85,7 +86,25 @@ All 4 feasibility checks passed well ahead of the `≤ 1.15×` threshold (`0.487
 Full `bloodscan` v0.1 Host-pure connect binary (`blood build bloodscan.main -o bloodscan`,
 `1,114,848` bytes / `1,088.7 KiB`, stripped, `libc`-only, `105/105` unit + `SimNet` tests passing).
 
-### Speed & Lightness (`B1`, `B2`, `B3`, `D1`, `D2` vs local baseline `baseline 2.4.1`)
+### Speed & Lightness vs Pinned Baseline `baseline 4.0.1` (`B1`, `B2`, `B3`, `D1`, `D2`)
+
+Re-run after updating the baseline binary to `baseline 4.0.1` (`6,507.5 KiB`)
+and adding the loopback TCP self-connect guard (`is_loopback_self_connect`) in
+`scan/connect.blood` (`bloodscan` v0.1 binary: `1,117,288` bytes / `1,091.1 KiB`,
+`106/106` tests passing, `0` phantom ports across `5 × 65,535` loopback runs).
+
+| Scenario | Tool / Config | Median | Min | Max / p95 | Peak RSS (`ru_maxrss`) | Binary Size | Accuracy | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| B1 floor | `/usr/bin/true` (30 runs) | `0.269 ms` | — | p95 `0.407 ms` | — | — | — | timer floor |
+| B1 1-port | `bloodscan` v0.1 (`-p 19301 --json --no-banner --no-progress`, 30 runs) | **`0.536 ms`** | — | p95 `0.604 ms` | **`2,984 KiB`** | **`1,091.1 KiB`** | 100 % | **1.28× faster, 2.02× less RSS, 5.96× smaller binary** |
+| B1 1-port | baseline `4.0.1` (`-p 19301 -g -t 500`, 30 runs) | `0.686 ms` | — | p95 `0.750 ms` | `6,018 KiB` | `6,507.5 KiB` | 100 % | baseline |
+| B3 1,000p | `bloodscan` v0.1 (`-p 19001-20000 --json`, ABBA × 10) | **`13.12 ms`** | — | — | **`2,984 KiB`** | `1,091.1 KiB` | 100 % | **1.07× faster, 2.3× less RSS** |
+| B3 1,000p | baseline `4.0.1` (`-r 19001-20000 -g -b 4096 -t 1000`, ABBA × 10) | `14.05 ms` | — | — | `6,796 KiB` | `6,507.5 KiB` | 100 % | baseline |
+| B2 65k (`T0`) | `bloodscan` v0.1 (defaults `auto=4096, t=1000`, ABBA × 6) | **`1,100.3 ms`** | `1,096.9 ms` | max `1,170.0 ms` | **`3,114 KiB`** | `1,091.1 KiB` | 100 % (`0` self-connects) | **1.05× faster (`-53.6 ms`), 2.6× less RSS (`-5.1 MB`)** |
+| B2 65k (`T0`) | baseline `4.0.1` (`-g -b 4096 -t 1000 --ulimit 5000`, ABBA × 6) | `1,153.9 ms` | `1,137.7 ms` | max `1,227.4 ms` | `8,218 KiB` | `6,507.5 KiB` | 100 % | baseline |
+| B2 65k (`T0`) | baseline `4.0.1` (defaults `-g`, 3 runs) | `1,151.6 ms` | — | — | `7,972 KiB` | `6,507.5 KiB` | 100 % | baseline defaults |
+
+### Historical Reference: Initial v0.1 vs `baseline 2.4.1` (`B1`, `B2`, `B3`, `D1`, `D2`)
 
 Measured with `bench/microbench.c` (`posix_spawn` + `CLOCK_MONOTONIC_RAW` +
 `wait4`/`ru_maxrss`), interleaved ABBA, proper accepting fixture listeners on
@@ -106,10 +125,11 @@ verified 100 % before timing.
 
 | Check | Result |
 | --- | --- |
-| `blood check` + `blood test` | **PASS** (`105/105` passing, including `SimNet` + `MemFs` + `@budget(max_heap_allocs: 0)`) |
+| `blood check` + `blood test` | **PASS** (`106/106` passing, including `SimNet` + `MemFs` + `@budget(max_heap_allocs: 0)` + loopback self-connect guard) |
+| Loopback self-connect accuracy (`5 × 65,535` runs vs `ss -ltnH`) | **PASS** (`0` phantom ports across all 5 full sweeps) |
 | `./tests/netns.sh smoke ./bloodscan` | **PASS** (`S1` all-closed v4/v6, `S2` sparse open v4/v6, `S4` 100 filtered via `nftables DROP`, `S5` mixed open/closed/filtered) |
 | `./tests/netns.sh veth-smoke ./bloodscan` | **PASS** (`T1` veth `10.77.0.2`, `3 open / 17 closed`) |
 | `C1` (`ulimit -n 256`, 65,535 ports, `--concurrency 4096`) | **PASS** (`rc=0`, auto-capped to `192`, `concurrency_capped` warning, `65,535` scanned, 0 lost ports, `1,366 ms`) |
 | Broken pipe (`--ndjson \| head -n 2`, `set -o pipefail`) | **PASS** (`rc=0`) |
 
-*(Note: re-benchmark against `baseline 4.0.1` once updated locally using `BASELINE_BIN=/path/to/baseline-4.0.1`.)*
+*(Benchmarks above now pinned against `baseline 4.0.1`.)*

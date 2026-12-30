@@ -97,6 +97,31 @@ priv fn cleanup_engine(
 }
 
 /// Runs a non-blocking connect scan using only Net, Poll, and Clock.
+priv fn is_loopback_ip(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => (v4.bits() >> 24) == 127u32,
+        .V6(v6) => {
+            let oct = v6.octets()
+            oct[0] == 0 && oct[1] == 0 && oct[2] == 0 && oct[3] == 0
+                && oct[4] == 0 && oct[5] == 0 && oct[6] == 0 && oct[7] == 0
+                && oct[8] == 0 && oct[9] == 0 && oct[10] == 0 && oct[11] == 0
+                && oct[12] == 0 && oct[13] == 0 && oct[14] == 0 && oct[15] == 1
+        }
+    }
+}
+
+priv fn is_loopback_self_connect(ip: std.sys.IpAddr, fd: std.os.Fd, dst_port: u16) -> bool
+    needs { std.sys.Net }
+{
+    if !is_loopback_ip(ip) {
+        return false
+    }
+    match (try std.sys.Net.local_port(fd)) {
+        .Ok(lp) => lp == dst_port,
+        .Err(_) => false,
+    }
+}
+
 pub fn run_connect(
     plan: ScanPlan,
     signal_fd: Option<i32>,
@@ -225,7 +250,12 @@ pub fn run_connect(
                 .Ok(cs) => {
                     match move cs {
                         .Connected { fd } => {
+                            let self_conn = is_loopback_self_connect(ip, fd, probe.port)
                             std.sys.Net.close_quiet(move fd)
+                            if self_conn {
+                                pending.push(probe)
+                                continue
+                            }
                             bc.on_clean_completion()
                             on_event(ConnectEvent.OpenPort {
                                 host_idx: probe.host_idx,
@@ -518,9 +548,22 @@ pub fn run_connect(
                 timers.set(slot, .None)
                 let fd = std.os.from_raw(raw)
                 let finish_res = try std.sys.Net.connect_finish(fd)
+                let ip = targets[host_idx].ip
+                let self_conn = match finish_res {
+                    .Ok(_) => is_loopback_self_connect(ip, fd, port),
+                    .Err(_) => false,
+                }
                 std.sys.Net.close_quiet(move fd)
                 pool.release(slot)
-                let ip = targets[host_idx].ip
+                if self_conn {
+                    pending.push(Probe {
+                        host_idx: host_idx,
+                        port_idx: port_idx,
+                        port: port,
+                        attempt: attempt,
+                    })
+                    continue
+                }
                 match finish_res {
                     .Ok(_) => {
                         bc.on_clean_completion()
@@ -1455,4 +1498,12 @@ test "connect propagates callback failure and cleans up active fds" {
         assert std.sim.NetCtrl.open_socket_count() == 1
         assert std.sim.NetCtrl.live_pollers().len() == 0
     }
+}
+
+test "is_loopback_ip classifies ipv4 and ipv6 loopback" {
+    assert is_loopback_ip(std.sys.IpAddr.parse("127.0.0.1")?)
+    assert is_loopback_ip(std.sys.IpAddr.parse("127.42.0.9")?)
+    assert is_loopback_ip(std.sys.IpAddr.parse("::1")?)
+    assert !is_loopback_ip(std.sys.IpAddr.parse("10.0.0.1")?)
+    assert !is_loopback_ip(std.sys.IpAddr.parse("2001:db8::1")?)
 }
