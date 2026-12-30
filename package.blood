@@ -1,0 +1,6 @@
+Package {
+    name: "bloodscan"
+    version: "0.1.0"
+    entry: "bloodscan.main"
+    toolchain: "0.0.26"
+}

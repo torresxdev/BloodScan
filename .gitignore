@@ -1,0 +1,14 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/bloodscan
+
+# Local secrets (keep .env.example tracked)
+.env
+.env.*
+!.env.example
