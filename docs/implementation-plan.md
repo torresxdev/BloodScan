@@ -26,7 +26,7 @@ marketing assumption.
 | Same machine, 65,535 ports, SYN | ~1.8 s | ≤ 1.0 s |
 | VPN / `tun0` (CTF labs) | Ethernet-oriented raw path; no link-aware pacing | SYN works on `tun0`/`lo`/Ethernet; link-aware default rate; 100 % accuracy at 2 % loss with `--tries 2` |
 | fd / ephemeral exhaustion | user must tune ulimit/batch; errors can surface mid-scan | auto concurrency cap + backpressure halving; **never loses or misclassifies a port** |
-| Closed vs filtered visibility | open-only by default | per-state counts (`open`/`closed`/`filtered`/`unknown`) in every output mode |
+| Closed vs filtered visibility | open-only by default | per-state counts (open/closed/filtered/unknown) in every output mode |
 | Footprint | async runtime, multi-MB static binary | ≤ 50 % of baseline binary size, < 5 ms startup, lower peak RSS |
 | Machine output | file-oriented JSON/CSV/XML | streaming NDJSON + JSON contract with stable exit codes ([schema.md](schema.md)) |
 | Feedback on long scans | minimal | TTY progress line (rate, ETA, open count) on stderr |
@@ -69,7 +69,7 @@ adjusted; no target is dropped silently.
 
 | Topic | Decision |
 | --- | --- |
-| Language | Blood `0.0.26`, pinned in `package.blood` (`toolchain: "0.0.26"`) |
+| Language | Blood 0.0.26, pinned in `package.blood` (`toolchain: "0.0.26"`) |
 | Platform | Linux x86-64 first; portable `std.sys.*` seams for macOS later |
 | Connect engine | Host-pure: `std.sys.Net` + `std.sys.Poll` + `std.sys.TimerHeap` + `std.sys.Clock`; no `std.os.Libc` anywhere in Stage 1, so the engine runs deterministically under `std.sim.NetEnv` |
 | Kernel limits & link type | Read via `std.sys.Fs` from `/proc` and `/sys` (Host-pure, `MemFs`-testable): `/proc/self/limits`, `/proc/sys/net/ipv4/ip_local_port_range`, `/proc/net/route`, `/proc/net/ipv6_route`, `/sys/class/net/<if>/type` |
@@ -124,8 +124,8 @@ Shared abstractions:
 - `Scanner`: consumes a `ScanPlan`, emits `ScanEvent` (`PortOpen`,
   `PortClosed`, `PortFiltered`, `Warning`, `HostDone`, `Progress`, `Done`).
   Connect mode needs only `{ std.sys.Net, std.sys.Poll, std.sys.Clock }`.
-- `--mode auto` (default) selects once globally: `syn` when `CAP_NET_RAW` is
-  available and all hosts are IPv4, else `connect`; the actual `engine` is
+- `--mode auto` (default) selects once globally: syn when `CAP_NET_RAW` is
+  available and all hosts are IPv4, else connect; the actual `engine` is
   always reported.
 
 ## 6. Stateless SYN Cookie Scheme
@@ -138,7 +138,7 @@ Shared abstractions:
 - Source-port block: `B = tries` consecutive ports (`--tries <= 8`) chosen at
   random **outside** `ip_local_port_range` and above 1023 with
   `base <= 65535 - tries + 1` (guarantees `base + tries - 1 <= 65535`, no `u16`
-  overflow; e.g. within `61000–65535` on default kernels), skipping ports with
+  overflow; e.g. within 61000–65535 on default kernels), skipping ports with
   listening sockets in `/proc/net/tcp{,6}`.
 - Attempt `k` (`0 <= k < tries`) uses `src_port = base + k`.
 - `iss = trunc_u32(SipKey.hash13(key, src_ip || dst_ip || dst_port || src_port))`.
@@ -155,11 +155,11 @@ Shared abstractions:
 ## 7. Scheduling Model
 
 - **Probe order**: port-major, host-interleaved — for each port in ascending
-  order, one probe per host. Load per host is `concurrency / hosts`, which
+  order, one probe per host. Load per host is concurrency / hosts, which
   avoids hammering one target and spreads per-host rate limits.
 - **In-flight pool**: one global pool bounded by effective `--concurrency`;
   `HostDone` is emitted when all of a host's ports are concluded.
-- **Pacing**: token bucket at effective `--rate` (`0` = unbounded, still capped
+- **Pacing**: token bucket at effective `--rate` (0 = unbounded, still capped
   by concurrency).
 - **Backpressure controller** (connect): on `EMFILE`/`ENFILE`/`EADDRNOTAVAIL`/
   `ENOBUFS`/`EAGAIN`, requeue the port, halve the in-flight cap (min 1), emit
@@ -167,14 +167,14 @@ Shared abstractions:
   up to the configured cap. If the cap stays at 1 and errors persist for 5 s,
   abort with exit 1. Ports are never lost or misclassified.
 - **Defaults** (exact formulas in [schema.md](schema.md#3-effective-limits-and-defaults)):
-  ports `1-65535`, `--concurrency auto`, `--rate auto` (link-aware),
+  ports 1-65535, `--concurrency auto`, `--rate auto` (link-aware),
   `--timeout 1000`, `--tries 1`.
 
 ## 8. Stages
 
 ### Stage 0 — Bootstrap (done)
 
-- `blood new`, toolchain pinned to `0.0.26`, gates verified, docs and banner
+- `blood new`, toolchain pinned to 0.0.26, gates verified, docs and banner
   assets written, initial commit pushed (`b62bc5e`).
 
 ### Stage 0.5 — Feasibility spike (done — GO)
@@ -182,20 +182,20 @@ Shared abstractions:
 All 4 assumptions validated in isolated scratch packages (see
 [BENCHMARKS.md](../BENCHMARKS.md)):
 
-1. **Connect 65k loopback vs baseline (`baseline 2.4.1`, ABBA × 6, `c=4096, t=1000`):**
-   `1,157.8 ms` median vs `2,376.2 ms` (**`0.487×` — 2.05× faster**), peak RSS
-   **`2.1 MB`** vs `308.9 MB` (`147×` lower), binary **`412.7 KiB`** vs `4.39 MB`,
+1. **Connect 65k loopback vs baseline (reference baseline scanner, ABBA × 6, c=4096, t=1000):**
+   1,157.8 ms median vs 2,376.2 ms (**0.487× — 2.05× faster**), peak RSS
+   **2.1 MB** vs 308.9 MB (147× lower), binary **412.7 KiB** vs 4.39 MB,
    100 % accuracy on 5 fixture ports.
-2. **`std.sim.NetEnv`:** `29/29` tests passing in `0.56 s` wall time covering
+2. **`std.sim.NetEnv`:** 29/29 tests passing in 0.56 s wall time covering
    open (immediate + delayed), `ECONNREFUSED`, filtered timeout/partition with
-   `SimClock`, IPv6 `::1`, and `EMFILE`/`EADDRNOTAVAIL` via a thin forwarding
+   `SimClock`, IPv6 ::1, and `EMFILE`/`EADDRNOTAVAIL` via a thin forwarding
    `Net.Faults` test layer.
 3. **C FFI + raw L3 + cap drop:** `blood build` links `csrc/raw_probe.c` cleanly
-   (`163.9 KiB`, `libc`-only, zero `libcap`); `AF_INET/SOCK_RAW/IPPROTO_RAW` +
+   (163.9 KiB, libc-only, zero libcap); `AF_INET`/`SOCK_RAW`/`IPPROTO_RAW` +
    `IP_HDRINCL` succeeds in rootless netns (`unshare --user --map-root-user --net`),
    clears bit 13 (`CAP_NET_RAW`) via `SYS_capget`/`SYS_capset`, and fails with
    `EPERM` immediately after drop.
-4. **`POLL_BATCH`:** `std.sys.Poll.batch_capacity()` on Linux is **`512`**
+4. **`POLL_BATCH`:** `std.sys.Poll.batch_capacity()` on Linux is **512**
    (`epoll_wait_512`), scanning 65,535 ports in **128 `poll_wait` calls** — no
    custom `PollBackend` FFI seam required for Stage 1.
 
@@ -210,33 +210,33 @@ Tasks:
    codes/stderr.
 1. **CLI** (`@derive(cli.Command)`): all v1 flags from
    [schema.md](schema.md#1-cli-flags-and-defaults). `--mode syn` returns
-   `exit 2` (`unsupported_mode`) until Stage 2a; `--no-nmap` is accepted as a
+   exit 2 (`unsupported_mode`) until Stage 2a; `--no-nmap` is accepted as a
    no-op until Stage 3. `std.sys.Signals.open` (`SIGINT`/`SIGTERM`) registered
    in the poller; `std.sys.ignore_sigpipe_scoped` for clean broken pipes.
 2. **Targets**: IPv4/IPv6 literals, IPv4 CIDR (host bits normalized), comma
    lists, exclusions before expansion, dedup per canonical IP, `--max-targets`
-   cap; **IPv6 CIDR always rejected** (`exit 2`, `invalid_target`). Hostnames
+   cap; **IPv6 CIDR always rejected** (exit 2, `invalid_target`). Hostnames
    resolved up front via `std.sys.Dns.resolve` + `SocketAddr.from_dns`; first
    IPv4 (else first IPv6) by default, `--all-addresses` for every unique
-   address. Any resolution failure aborts before scanning (`exit 1`,
+   address. Any resolution failure aborts before scanning (exit 1,
    `resolve_failed`).
-3. **Ports**: default `1-65535`; `80`, `1-1024`, comma lists, `top100`,
-   `top1000` (clean-room data); offending token reported (`exit 2`).
+3. **Ports**: default 1-65535; 80, 1-1024, comma lists, `top100`,
+   `top1000` (clean-room data); offending token reported (exit 2).
 4. **System info (`sysinfo.blood`)**: Host-pure parsers for nofile, ephemeral
-   range, IPv4/IPv6 routes, interface link type (`ARPHRD`: Ethernet `1`,
-   loopback `772`, `none` `65534`, PPP `512`), and conntrack count/max, all
+   range, IPv4/IPv6 routes, interface link type (`ARPHRD`: Ethernet 1,
+   loopback 772, none 65534, PPP 512), and conntrack count/max, all
    with fallbacks and `MemFs` tests.
 5. **Connect engine**: `connect_start` handling both `Connected` (inline) and
    `InProgress` (poll + `connect_finish`); `wait_timers` + `TimerHeap` for
    timeouts/retries; dense slot table + packed states; Section 7 scheduler,
    limiter and backpressure controller; pure classifier per
    [schema.md](schema.md#4-classification-and-retry-semantics).
-   `SO_LINGER` stays out (revisit only if C2/S3 show `TIME_WAIT` pressure).
+   `SO_LINGER` stays out (revisit only if C2/S3 show TIME_WAIT pressure).
 6. **Output**: streaming human output, JSON, NDJSON, `-o FILE` tee, TTY
    progress line (Section 11), partial results with `complete: false` on
    interrupt in every mode.
 7. **Tests**: `std.sim.NetEnv` engine tests (refusals, timeouts, retries,
-   backpressure halving/recovery, cancellation, IPv6 `::1`); parser/property
+   backpressure halving/recovery, cancellation, IPv6 ::1); parser/property
    tests; classifier and sysinfo tests; `@budget(max_heap_allocs: 0)` hot-loop
    wrapper; rootless netns fixtures (`unshare --user --map-root-user --net`)
    for S1–S5 on loopback and veth.
@@ -247,9 +247,9 @@ Tasks:
 
 Acceptance:
 
-- Fixture ground truth matched for S1–S5 (IPv4 and `::1`), including counts.
+- Fixture ground truth matched for S1–S5 (IPv4 and ::1), including counts.
 - All-filtered host (B9, connect defaults) within target or gap documented.
-- `SIGINT` exits `130` with partial results and `complete: false`; broken pipe
+- `SIGINT` exits 130 with partial results and `complete: false`; broken pipe
   exits cleanly; `ulimit -n 256` scan completes with zero lost ports.
 - Gates green locally and in CI; hot-loop `@budget` test passes.
 
@@ -262,7 +262,7 @@ Tasks:
      `sendmmsg`.
    - RX: `AF_INET`/`SOCK_RAW`/`IPPROTO_TCP` and `IPPROTO_ICMP` sockets with
      classic BPF (`SO_ATTACH_FILTER`) keeping only inbound replies (`dst_port`
-     in `[base, base + tries)` and TCP `SYN+ACK` or `RST`, plus ICMP
+     in `[base, base + tries)` and TCP SYN+ACK or RST, plus ICMP
      dest-unreachable), which also drops our own outgoing SYNs and kernel RSTs
      on `lo` (whose `src_port`, not `dst_port`, is in the block); non-blocking,
      drained with `recvmmsg`.
@@ -270,9 +270,9 @@ Tasks:
      `getsockname`), no netlink needed.
    - Capability probe & early drop: open the raw sockets at startup when
      `--mode syn` or `--mode auto` is requested (`EPERM`/`EACCES` →
-     `cap_net_raw_required` for `syn`, fallback for `auto`), and **drop
+     `cap_net_raw_required` for syn, fallback for auto), and **drop
      `CAP_NET_RAW` (`capset`) immediately** before DNS resolution, packet
-     parsing, or Nmap handoff (if `auto` later selects `connect`, e.g. for IPv6
+     parsing, or Nmap handoff (if auto later selects connect, e.g. for IPv6
      targets, simply close the unused raw fds). Also set `PR_SET_NO_NEW_PRIVS`
      when Nmap handoff will not run (`--no-nmap`, `--json`, `--ndjson`,
      `--quiet`) so file capabilities on `/usr/bin/nmap` remain usable when the
@@ -287,7 +287,7 @@ Tasks:
 4. **Conntrack awareness**: raw L3 traffic traverses netfilter; read
    `nf_conntrack_count`/`nf_conntrack_max` and emit `conntrack_pressure` when
    the scan would exceed ~80 % of headroom.
-5. **Mode selection**: `--mode syn` without capability → `exit 1`;
+5. **Mode selection**: `--mode syn` without capability → exit 1;
    `--mode auto` falls back to connect with `syn_fallback_connect`.
 6. **Tests**: golden packets, checksum and cookie vectors, fuzz corpus
    (truncated/malformed/duplicate/out-of-order/forged-cookie packets), rootless
@@ -342,7 +342,7 @@ modes never spawn nmap; gates green.
 2. `blood profile --alloc --heap-live`, `blood bench`, ring/RSS sizing,
    decision on `SO_LINGER` from S3/C2 data.
 3. Raw IPv6 SYN (raw L3 makes this mostly codec work; no NDP needed) as a
-   stretch goal; otherwise documented as post-v1 with `auto` → connect for IPv6.
+   stretch goal; otherwise documented as post-v1 with auto → connect for IPv6.
 4. Packaging: stripped release binary, `setcap cap_net_raw+ep` docs, security
    notes, final `BENCHMARKS.md` against every Section 1 target.
 
@@ -389,13 +389,13 @@ never interleave. Cleared on completion.
 **Banner (stderr)** — assets `assets/banner.txt`, `banner_red.ans`,
 `banner_red_16.ans` (10 lines, 89 cols):
 
-- Embedded as `const` strings in `ui/banner.blood` (Blood `0.0.26` has no
+- Embedded as `const` strings in `ui/banner.blood` (Blood 0.0.26 has no
   `@embed`), with a test asserting byte parity with `assets/`.
 - Shown only if `std.sys.Stdio.is_tty(2)`, not `TERM=dumb`, and none of
   `--json`, `--ndjson`, `--quiet`, `--no-banner`.
 - Width: open `/dev/tty` with `std.sys.Fs.open` → `std.sys.Tty.winsize(fd)`
   (takes a `std.os.Fd`, not an `i32`) → close; fall back to `COLUMNS`. Width
-  `< 89` or unknown → one compact header line instead of the art.
+  < 89 or unknown → one compact header line instead of the art.
 - Color: `--mono`/`NO_COLOR` → mono; `COLORTERM=truecolor|24bit` → truecolor;
   color-capable `TERM` → 16-color; else mono.
 - Tests: widths 79/80/89, all variants, `NO_COLOR`, `TERM=dumb`, non-TTY
@@ -406,7 +406,7 @@ never interleave. Cleared on completion.
 1. Start **Stage 2a (v0.2 Stateless SYN over raw L3 IPv4)**: `csrc/raw_sock.c/.h`,
    `net/checksum.blood`, `net/cookie.blood`, `net/packet.blood`,
    `net/raw_sock.blood`, `scan/syn.blood`, `main.blood` `--mode auto|syn`
-   wiring, rootless netns `T0`/`T1`/`T1-tun` SYN parity tests, and `B9`
+   wiring, rootless netns T0/T1/T1-tun SYN parity tests, and B9
    all-filtered benchmarks in [BENCHMARKS.md](../BENCHMARKS.md).
 
 ## 13. Post-v1 Direction

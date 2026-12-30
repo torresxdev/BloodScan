@@ -44,8 +44,25 @@ B3_PORTS = (3306, 5432, 6379, 8080, 8443, 27017)
 BLOODSCAN_TIMEOUT_MS = 1000
 BASELINE_TIMEOUT_MS = 1000
 BASELINE_ULIMIT = 5000
-PINNED_BASELINE_VERSION = "baseline 2.4.1"
-PINNED_BASELINE_SHA256 = "45094252eba821d358fe3cd5ec1431d992567c9a190c976da2b72816ee486732"
+PINNED_BASELINE_VERSION = "baseline 4.0.1"
+PINNED_BASELINE_SHA256 = "8d61cd616407d7963b0567cd4b02433bc1e3f8bef724931d6770b3751148d240"
+# Compressed port-range spec matching BloodScan's built-in `top1000` set
+# (1,000 ports from ports.blood). reference baseline 4.0.1's `--top` reads `ports` from
+# the config file and falls back to all 65,535 ports when `-n`/`--no-config`
+# is set, so B3 passes the identical 1,000-port set explicitly via `-p`.
+B3_TOP1000_SPEC = (
+    "1-2,5,7,9,11,13,15,17,19-25,27,29,31,33,37,39,41-56,58,61-74,76,78-80,"
+    "82,84-86,88-91,93-113,115-143,145-196,198-224,242-248,256-257,259-269,"
+    "271,280-284,287,308-320,322-324,333,344-348,350-452,456-536,538-569,"
+    "571-584,586-590,592-658,660-699,701-702,704-707,709-715,729-731,741-742,"
+    "744,747-754,758-765,767,769-777,780,800-802,808,810,828-833,847-848,"
+    "853-854,860-862,871,873,875,886-888,900-903,910-913,953,989-993,995-1001,"
+    "1010,1021-1022,1025-1026,1029,1033-1275,1277-1302,1433-1434,1521,1723,"
+    "1883,2049,2181,2375-2376,3000,3128,3260,3306,3389,4444,4567,5000,5060,"
+    "5222,5432,5672,5900,5984,6000,6379,6443,6667,7001,7070,8000,8008,"
+    "8080-8081,8088,8443,8888,9000,9042,9090,9092,9100,9200,9300,9418,11211,"
+    "15672,27017-27018,50000"
+)
 VETH_PARENT = "bsv0"
 VETH_PEER = "bsv1"
 VETH_PARENT_IP = "10.77.0.1"
@@ -215,6 +232,11 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         "--results-dir",
         default=None,
         help="Override results directory (default: bench/results/<date>-<host>)",
+    )
+    parser.add_argument(
+        "--allow-unpinned-baseline",
+        action="store_true",
+        help="Allow running even if BASELINE_BIN SHA-256 does not match PINNED_BASELINE_SHA256",
     )
     parser.add_argument("--veth-child", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--child-entered", default=None, help=argparse.SUPPRESS)
@@ -669,82 +691,114 @@ def measure_microbench(
     expected: list[int],
     timeout: float = 300.0,
 ) -> RunResult:
-    validation = measure_direct(cmd, parser, expected, timeout)
-    validation_error = validation.error
-    validation_ok = validation.accuracy_ok
-    validation_ports = validation.open_ports
-    timing_cmd = [str(microbench), "1", *cmd]
+    stdout_tmp = Path(tempfile.mkdtemp(prefix="bloodscan-stdout-"))
+    stdout_file = stdout_tmp / "child.stdout"
+    timing_cmd = [str(microbench), "--stdout-file", str(stdout_file), "1", *cmd]
     try:
-        proc = subprocess.run(
-            timing_cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
+        try:
+            proc = subprocess.run(
+                timing_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return RunResult(
+                duration_ms=None,
+                exit_code=None,
+                rss_kib=None,
+                open_ports=None,
+                accuracy_ok=False,
+                error=f"microbench failed: {type(exc).__name__}: {exc}",
+                command=cmd,
+                backend="microbench",
+                timing_command=timing_cmd,
+            )
+        if proc.returncode != 0:
+            return RunResult(
+                duration_ms=None,
+                exit_code=None,
+                rss_kib=None,
+                open_ports=None,
+                accuracy_ok=False,
+                error=f"microbench exited {proc.returncode}: {proc.stderr.strip()}",
+                command=cmd,
+                backend="microbench",
+                timing_command=timing_cmd,
+            )
+        try:
+            summary = json.loads(proc.stdout)
+            duration_ms = float(summary["median_ms"])
+            rss_kib = int(summary["median_rss_kib"])
+            codes = summary["exit_codes"]
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+            return RunResult(
+                duration_ms=None,
+                exit_code=None,
+                rss_kib=None,
+                open_ports=None,
+                accuracy_ok=False,
+                error=f"microbench JSON parse error: {exc}",
+                command=cmd,
+                backend="microbench",
+                timing_command=timing_cmd,
+            )
+        exit_code = (
+            codes[0]
+            if isinstance(codes, list) and len(codes) == 1 and isinstance(codes[0], int)
+            else None
         )
-    except (OSError, subprocess.SubprocessError) as exc:
+        captured_stdout = read_text(stdout_file)
+        if captured_stdout is None:
+            return RunResult(
+                duration_ms=duration_ms,
+                exit_code=exit_code,
+                rss_kib=rss_kib,
+                open_ports=None,
+                accuracy_ok=False,
+                error=f"failed to read captured child stdout: {stdout_file}",
+                command=cmd,
+                backend="microbench",
+                timing_command=timing_cmd,
+            )
+        try:
+            open_ports = parser(captured_stdout)
+        except Exception as exc:
+            return RunResult(
+                duration_ms=duration_ms,
+                exit_code=exit_code,
+                rss_kib=rss_kib,
+                open_ports=None,
+                accuracy_ok=False,
+                error=f"output parse error: {exc}",
+                command=cmd,
+                backend="microbench",
+                timing_command=timing_cmd,
+            )
+        errors: list[str] = []
+        if exit_code is None:
+            errors.append(f"unexpected microbench exit_codes={codes!r}")
+        elif exit_code != 0:
+            errors.append(f"microbench child exit_code={exit_code}")
+        if open_ports != expected:
+            errors.append(f"open_ports={open_ports} != expected {expected}")
         return RunResult(
-            duration_ms=None,
-            exit_code=None,
-            rss_kib=None,
-            open_ports=validation_ports,
-            accuracy_ok=False,
-            error=f"microbench failed: {type(exc).__name__}: {exc}",
+            duration_ms=duration_ms,
+            exit_code=exit_code,
+            rss_kib=rss_kib,
+            open_ports=open_ports,
+            accuracy_ok=not errors,
+            error="; ".join(errors) if errors else None,
             command=cmd,
             backend="microbench",
             timing_command=timing_cmd,
         )
-    if proc.returncode != 0:
-        return RunResult(
-            duration_ms=None,
-            exit_code=None,
-            rss_kib=None,
-            open_ports=validation_ports,
-            accuracy_ok=False,
-            error=f"microbench exited {proc.returncode}: {proc.stderr.strip()}",
-            command=cmd,
-            backend="microbench",
-            timing_command=timing_cmd,
-        )
-    try:
-        summary = json.loads(proc.stdout)
-        duration_ms = float(summary["median_ms"])
-        rss_kib = int(summary["median_rss_kib"])
-        codes = summary["exit_codes"]
-    except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
-        return RunResult(
-            duration_ms=None,
-            exit_code=None,
-            rss_kib=None,
-            open_ports=validation_ports,
-            accuracy_ok=False,
-            error=f"microbench JSON parse error: {exc}",
-            command=cmd,
-            backend="microbench",
-            timing_command=timing_cmd,
-        )
-    exit_code = codes[0] if isinstance(codes, list) and len(codes) == 1 and isinstance(codes[0], int) else None
-    errors: list[str] = []
-    if not validation_ok:
-        errors.append(validation_error or "validation run failed")
-    if exit_code is None:
-        errors.append(f"unexpected microbench exit_codes={codes!r}")
-    elif exit_code != 0:
-        errors.append(f"microbench child exit_code={exit_code}")
-    return RunResult(
-        duration_ms=duration_ms,
-        exit_code=exit_code,
-        rss_kib=rss_kib,
-        open_ports=validation_ports,
-        accuracy_ok=not errors,
-        error="; ".join(errors) if errors else None,
-        command=cmd,
-        backend="microbench",
-        timing_command=timing_cmd,
-    )
+    finally:
+        shutil.rmtree(stdout_tmp, ignore_errors=True)
 
 
 def ensure_microbench() -> tuple[Path, Path | None]:
@@ -784,7 +838,7 @@ def build_commands(
         base_port_args = ["-p", str(B1_PORT)]
     elif spec.id == "B3":
         bs_port_args = ["-p", "top1000"]
-        base_port_args = ["--top"]
+        base_port_args = ["-p", B3_TOP1000_SPEC]
     else:
         bs_port_args = ["-p", "1-65535"]
         base_port_args = ["-r", "1-65535"]
@@ -862,16 +916,24 @@ def bootstrap_ci_medians(
     resamples: int,
     seed: int,
 ) -> tuple[float, float]:
+    """Paired ABBA-block bootstrap 95% CI on median(bloodscan_i - baseline_i)."""
+    if len(bloodscan_values) != len(baseline_values) or not bloodscan_values:
+        raise ValueError("paired bootstrap requires equal non-empty sample lists")
+    paired_diffs = [a - b for a, b in zip(bloodscan_values, baseline_values)]
+    # Group consecutive paired differences into ABBA blocks of size 2
+    # (preserving drift cancellation across A,B,B,A; trailing odd pair is size 1).
+    blocks = [paired_diffs[i : i + 2] for i in range(0, len(paired_diffs), 2)]
+    num_blocks = len(blocks)
     rng = random.Random(seed)
-    n_a = len(bloodscan_values)
-    n_b = len(baseline_values)
-    diffs: list[float] = []
+    boot_medians: list[float] = []
     for _ in range(resamples):
-        sample_a = sorted(bloodscan_values[rng.randrange(n_a)] for _ in range(n_a))
-        sample_b = sorted(baseline_values[rng.randrange(n_b)] for _ in range(n_b))
-        diffs.append(median_sorted(sample_a) - median_sorted(sample_b))
-    diffs.sort()
-    return quantile_sorted(diffs, 0.025), quantile_sorted(diffs, 0.975)
+        sample_diffs: list[float] = []
+        for _ in range(num_blocks):
+            sample_diffs.extend(blocks[rng.randrange(num_blocks)])
+        sample_diffs.sort()
+        boot_medians.append(median_sorted(sample_diffs))
+    boot_medians.sort()
+    return quantile_sorted(boot_medians, 0.025), quantile_sorted(boot_medians, 0.975)
 
 
 def collect_environment(
@@ -975,6 +1037,7 @@ def collect_environment(
             "pinned_version": PINNED_BASELINE_VERSION,
             "pinned_sha256": PINNED_BASELINE_SHA256,
             "sha256_matches_pinned": baseline_sha == PINNED_BASELINE_SHA256,
+            "allow_unpinned_baseline": args.allow_unpinned_baseline,
         },
         "topology": args.topology,
         "target": target,
@@ -1074,9 +1137,9 @@ def run_benchmark(
     def execute(tool: str) -> RunResult:
         cmd = commands[tool]
         parser = parsers[tool]
-        if spec.id == "B1":
+        if spec.id in ("B1", "B2", "B3"):
             if microbench is None:
-                raise RuntimeError("B1 requires a compiled microbench binary")
+                raise RuntimeError(f"{spec.id} requires a compiled microbench binary")
             return measure_microbench(microbench, cmd, parser, expected)
         return measure_direct(cmd, parser, expected)
 
@@ -1134,6 +1197,10 @@ def run_benchmark(
         bs_median = float(stats["bloodscan"]["median_ms"])  # type: ignore[index]
         base_median = float(stats["baseline"]["median_ms"])  # type: ignore[index]
         median_diff = bs_median - base_median
+        paired_diffs = sorted(
+            a - b for a, b in zip(measured["bloodscan"], measured["baseline"])
+        )
+        paired_median_diff = median_sorted(paired_diffs)
         seed = args.seed + bench_index * 1009
         ci_low, ci_high = bootstrap_ci_medians(
             measured["bloodscan"],
@@ -1142,19 +1209,21 @@ def run_benchmark(
             seed,
         )
         ci_excludes_zero = ci_low > 0.0 or ci_high < 0.0
-        if ci_excludes_zero and abs(median_diff) >= 1.0:
-            verdict = "bloodscan faster" if median_diff < 0.0 else "bloodscan slower"
+        if ci_excludes_zero and abs(paired_median_diff) >= 1.0:
+            verdict = "bloodscan faster" if paired_median_diff < 0.0 else "bloodscan slower"
         else:
             verdict = "tie"
         report["stats"] = stats
         report["comparison"] = {
             "median_diff_ms": median_diff,
+            "paired_median_diff_ms": paired_median_diff,
             "direction": "bloodscan - baseline (negative favors bloodscan)",
+            "ci_method": "paired_abba_block_bootstrap",
             "ci_95_ms": [ci_low, ci_high],
             "bootstrap_resamples": BOOTSTRAP_RESAMPLES,
             "bootstrap_seed": seed,
             "ci_excludes_zero": ci_excludes_zero,
-            "abs_diff_ge_1ms": abs(median_diff) >= 1.0,
+            "abs_diff_ge_1ms": abs(paired_median_diff) >= 1.0,
             "verdict": verdict,
         }
         report["status"] = "passed"
@@ -1246,10 +1315,13 @@ def markdown_summary(
                 ci = comp.get("ci_95_ms", [0.0, 0.0])
                 lines.append("")
                 lines.append(
-                    f"- Median difference (bloodscan - baseline): `{comp['median_diff_ms']:.3f} ms`"
+                    f"- Median difference (median(bloodscan) - median(baseline)): "
+                    f"`{comp['median_diff_ms']:.3f} ms` · "
+                    f"paired median(bloodscan_i - baseline_i): "
+                    f"`{comp['paired_median_diff_ms']:.3f} ms`"
                 )
                 lines.append(
-                    f"- 95% bootstrap CI of median difference "
+                    f"- 95% paired ABBA-block bootstrap CI "
                     f"({comp['bootstrap_resamples']} resamples, seed {comp['bootstrap_seed']}): "
                     f"`[{ci[0]:.3f}, {ci[1]:.3f}] ms`"  # type: ignore[index]
                 )
@@ -1302,6 +1374,17 @@ def main(argv: Sequence[str]) -> int:
         print(f"harness: {exc}", file=sys.stderr)
         return 2
 
+    baseline_sha = sha256_file(baseline_bin)
+    if baseline_sha != PINNED_BASELINE_SHA256 and not args.allow_unpinned_baseline:
+        print(
+            f"harness: baseline binary SHA-256 mismatch for {baseline_bin}\n"
+            f"  actual: {baseline_sha}\n"
+            f"  pinned: {PINNED_BASELINE_SHA256} ({PINNED_BASELINE_VERSION})\n"
+            "  pass --allow-unpinned-baseline to override",
+            file=sys.stderr,
+        )
+        return 2
+
     bench_ids = [part.strip().upper() for part in args.bench.split(",") if part.strip()]
     if not bench_ids:
         print("harness: --bench selected no benchmarks", file=sys.stderr)
@@ -1333,7 +1416,7 @@ def main(argv: Sequence[str]) -> int:
 
     microbench: Path | None = None
     microbench_tmp: Path | None = None
-    if any(spec.id == "B1" for spec in benches):
+    if any(spec.id in ("B1", "B2", "B3") for spec in benches):
         try:
             microbench, microbench_tmp = ensure_microbench()
         except Exception as exc:

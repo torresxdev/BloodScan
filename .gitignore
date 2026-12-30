@@ -7,6 +7,10 @@
 *.o
 *.obj
 /bloodscan
+bench/microbench
+bench/results/
+__pycache__/
+*.py[cod]
 
 # Local secrets (keep .env.example tracked)
 .env

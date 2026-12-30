@@ -27,7 +27,7 @@ wrong result is a failed run. The baseline binary is an external reference tool
 - **Report defaults and tuned best separately:** compare out-of-the-box
   defaults head-to-head (testing BloodScan's `--concurrency auto` and
   link-aware `--rate auto` against baseline defaults), and separately compare
-  tuned sweeps (`concurrency`/`batch`, `ulimit`, `timeout`, `tries`, `rate`).
+  tuned sweeps (concurrency/batch, ulimit, timeout, tries, rate).
 - **Interleaved ABBA** on an idle machine; record every run, no cherry-picking.
 - Only claim a win when the delta exceeds the measured noise floor (Section 5).
 
@@ -42,12 +42,12 @@ Topologies:
 
 | ID | Topology | Purpose | Engines |
 | --- | --- | --- | --- |
-| T0 | loopback `127.0.0.1` / `::1` | fastest path, kernel shortcuts | `connect` (IPv4/IPv6), `syn` (IPv4 raw L3) |
-| T1 | rootless netns + veth pair (`unshare --user --map-root-user --net`), no tc | realistic L2/L3 Ethernet path without root or noise | `connect`, `syn` (L3 2a & `AF_PACKET` 2b) |
-| T1-tun | rootless netns + TUN pair (`ARPHRD_NONE`) | VPN/CTF L3 path (`tun0`/WireGuard-like) | `connect`, `syn` (raw L3) |
-| T2 | T1 or T1-tun + `tc netem` delay/jitter/loss | latency and loss conditions | `connect`, `syn` |
-| T3 | physical LAN (own hosts/VMs) | real NIC path, 1GbE/2.5GbE if available | `connect`, `syn` |
-| T4 | T2 with 100 ms RTT | WAN-like conditions (optional) | `connect`, `syn` |
+| T0 | loopback 127.0.0.1 / ::1 | fastest path, kernel shortcuts | connect (IPv4/IPv6), syn (IPv4 raw L3) |
+| T1 | rootless netns + veth pair (`unshare --user --map-root-user --net`), no tc | realistic L2/L3 Ethernet path without root or noise | connect, syn (L3 2a & `AF_PACKET` 2b) |
+| T1-tun | rootless netns + TUN pair (`ARPHRD_NONE`) | VPN/CTF L3 path (tun0/WireGuard-like) | connect, syn (raw L3) |
+| T2 | T1 or T1-tun + `tc netem` delay/jitter/loss | latency and loss conditions | connect, syn |
+| T3 | physical LAN (own hosts/VMs) | real NIC path, 1GbE/2.5GbE if available | connect, syn |
+| T4 | T2 with 100 ms RTT | WAN-like conditions (optional) | connect, syn |
 
 Target states (ground truth defined by fixture config):
 
@@ -55,23 +55,23 @@ Target states (ground truth defined by fixture config):
 | --- | --- | --- |
 | S1 | all closed | no listeners |
 | S2 | sparse open | e.g. 12 listeners, rest closed |
-| S3 | dense open | synthetic responder with 300+ open ports (checks `TIME_WAIT` pressure) |
+| S3 | dense open | synthetic responder with 300+ open ports (checks TIME_WAIT pressure) |
 | S4 | all filtered | nftables DROP rule; functional runs use 1,000 ports or 100–200 ms timeout; full 65,535-port run is benchmark **B9** |
 | S5 | mixed | open + closed + filtered; functional runs use 1,000 ports or 100–200 ms timeout |
 
 ## 3. Functional and Correctness Suite
 
 Run before any benchmark; any failure blocks benchmarking. Runs in CI without
-`sudo` via `std.sim.NetEnv` and rootless `unshare --user --map-root-user --net`.
+sudo via `std.sim.NetEnv` and rootless `unshare --user --map-root-user --net`.
 
 1. **Deterministic unit & simulation tests (no real sockets):**
    - Targets: IPv4/IPv6 literals, IPv4 CIDR host-bit normalization, exclusions
-     before expansion, canonical IP dedup, `--max-targets` cap (`exit 2`),
-     **IPv6 CIDR always rejected** (`exit 2`), hostname multi-A/AAAA selection
+     before expansion, canonical IP dedup, `--max-targets` cap (exit 2),
+     **IPv6 CIDR always rejected** (exit 2), hostname multi-A/AAAA selection
      (default first IPv4 else first IPv6 vs `--all-addresses`), fail-before-scan
-     on any unresolved host (`exit 1`, `resolve_failed`).
-   - Ports: default `1-65535`, single/range/comma lists, `top100`/`top1000`
-     (clean-room provenance verified), offending token on error (`exit 2`).
+     on any unresolved host (exit 1, `resolve_failed`).
+   - Ports: default 1-65535, single/range/comma lists, `top100`/`top1000`
+     (clean-room provenance verified), offending token on error (exit 2).
    - `sysinfo.blood` under `std.sys.MemFs`: `/proc/self/limits`,
      `/proc/sys/net/ipv4/ip_local_port_range`, `/proc/net/route`,
      `/proc/net/ipv6_route`, `/sys/class/net/<if>/type`,
@@ -82,8 +82,8 @@ Run before any benchmark; any failure blocks benchmarking. Runs in CI without
      `InProgress` + `connect_finish`, forced refusals/timeouts, `--tries`
      retries, port-major host-interleaved scheduling, backpressure halving and
      additive recovery (`EMFILE`/`EADDRNOTAVAIL`/`ENOBUFS`) with zero lost
-     ports, `backpressure_abort`, `SIGINT`/`SIGTERM` cancellation with `unknown`
-     counts, IPv6 `::1`.
+     ports, `backpressure_abort`, `SIGINT`/`SIGTERM` cancellation with unknown
+     counts, IPv6 ::1.
    - Pure classifier table ([schema.md](schema.md#4-classification-and-retry-semantics)).
    - SYN codec & cookies: IPv4/TCP/ICMP encode/decode, checksum vectors,
      O(1) SipHash cookie encode/validate with injected fixed `SipKey`,
@@ -92,21 +92,21 @@ Run before any benchmark; any failure blocks benchmarking. Runs in CI without
    - Hot-loop `@budget(max_heap_allocs: 0)` private test wrapper after warmup.
 2. **Fixture truth matrix (rootless netns):**
    - S1–S3 (including full 65,535-port runs) and S4–S5 (1,000-port set or
-     100–200 ms timeout) across T0 (`connect` IPv4/IPv6 + `syn` L3), T1
-     (`connect` + `syn`), T1-tun (`connect` + `syn` L3), and T2 without loss.
-   - Exact open-port set and `counts` (`open`/`closed`/`filtered`/`unknown`)
+     100–200 ms timeout) across T0 (connect IPv4/IPv6 + syn L3), T1
+     (connect + syn), T1-tun (connect + syn L3), and T2 without loss.
+   - Exact open-port set and `counts` (open/closed/filtered/unknown)
      must match fixture ground truth.
-3. **Cross-engine parity:** `connect` and `syn` produce identical port sets and
+3. **Cross-engine parity:** connect and syn produce identical port sets and
    counts on every T0/T1/T1-tun/T2 fixture.
 4. **Error, privilege, signal, and pipe handling:**
-   - Bad/conflicting flags (`exit 2`), `--mode syn` before v0.2 (`exit 2`),
-     missing `CAP_NET_RAW` with `--mode syn` (`exit 1`), `--mode auto` fallback
-     (`syn_fallback_connect`, `exit 0`).
+   - Bad/conflicting flags (exit 2), `--mode syn` before v0.2 (exit 2),
+     missing `CAP_NET_RAW` with `--mode syn` (exit 1), `--mode auto` fallback
+     (`syn_fallback_connect`, exit 0).
    - Capability drop verified via `/proc/self/status` (`CapEff` zeroed after
      raw socket open, before DNS/Nmap).
-   - `SIGINT` (`exit 130`) and `SIGTERM` (`exit 143`) emit partial results with
-     `complete: false` and `unknown` counts in human, JSON, and NDJSON modes.
-   - Broken pipe (`--ndjson | head -n 2`) exits cleanly with code `0` without
+   - `SIGINT` (exit 130) and `SIGTERM` (exit 143) emit partial results with
+     `complete: false` and unknown counts in human, JSON, and NDJSON modes.
+   - Broken pipe (`--ndjson | head -n 2`) exits cleanly with code 0 without
      panic.
 5. **Parser fuzzing:** truncated, malformed, duplicate, out-of-order, weird-flag,
    and forged-cookie TCP/ICMP packets; no trap, no hang, bounded memory.
@@ -118,12 +118,12 @@ Run before any benchmark; any failure blocks benchmarking. Runs in CI without
      lines, suppressed on non-TTY / `--quiet` / `--no-progress` / `--json` /
      `--ndjson`.
    - Banner goldens: embedded const parity with `assets/banner*`, widths
-     `79`/`80`/`89`, truecolor/16-color/mono, `NO_COLOR`, `TERM=dumb`, non-TTY
+     79/80/89, truecolor/16-color/mono, `NO_COLOR`, `TERM=dumb`, non-TTY
      silence, stdout cleanliness.
    - Fake-nmap stub (`fake_nmap.sh`) asserting exact argv via `std.sys.command`
      + `std.sys.arg`, `-6` on IPv6, compressed port ranges, `--` passthrough,
-     `--nmap-path`, zero-open skip, missing-nmap warning (`exit 0`), non-zero
-     nmap (`exit 1`), and silence under `--json`/`--ndjson`/`--no-nmap`/
+     `--nmap-path`, zero-open skip, missing-nmap warning (exit 0), non-zero
+     nmap (exit 1), and silence under `--json`/`--ndjson`/`--no-nmap`/
      `--quiet`.
 
 ## 4. Speed Benchmark Suite
@@ -163,7 +163,7 @@ Configuration classes to record and sweep (exact baseline flags pinned in
 - Report median, min, p95, stddev, and 95 % bootstrap CI (10,000 resamples) of
   the median difference; optionally Mann-Whitney U.
 - **Speed win**: CI of median difference excludes 0 **and**
-  `|median diff| >= 1 ms` (absolute), with 100 % correctness. Otherwise report
+  |median diff| ≥ 1 ms (absolute), with 100 % correctness. Otherwise report
   "tie" or "slower" with the actual delta.
 - **Lightness win**: peak RSS or binary size lower by ≥ 1 MB (or ≥ 1 % when
   below 1 MB) with stable repeated measurement; startup latency lower beyond
@@ -177,10 +177,10 @@ Configuration classes to record and sweep (exact baseline flags pinned in
 | ID | Test | Pass Criteria |
 | --- | --- | --- |
 | C1 | Concurrency/ulimit sweep (65k ports; `ulimit -n` 256/1024/8192/65535) | completes with **zero lost or misclassified ports**; auto-caps with `concurrency_capped` warning and backpressure halving/recovery |
-| C2 | Soak/repeated scans (100 × 65k or 1 h, including S3 dense open) | no RSS/fd growth, stable timing; measures whether `TIME_WAIT` justifies optional `SO_LINGER` |
+| C2 | Soak/repeated scans (100 × 65k or 1 h, including S3 dense open) | no RSS/fd growth, stable timing; measures whether TIME_WAIT justifies optional `SO_LINGER` |
 | C3 | Adversarial raw responder (duplicates, malformed, weird flags, ICMP unreachable, forged cookies, router-MAC replies) | no crash/trap, zero forged-cookie false positives, exact classification |
 | C4 | Fault injection (netem loss 5/10 %, delay spikes, link flap) | completes within timeout budget, accuracy reported |
-| C5 | Limited resources (`ulimit -v`, busy sibling CPU, `SIGINT`/`SIGTERM`, broken pipe) | clean exit (`130`/`143`/pipe), partial results emitted, no zombies, no panic |
+| C5 | Limited resources (`ulimit -v`, busy sibling CPU, `SIGINT`/`SIGTERM`, broken pipe) | clean exit (130/143/pipe), partial results emitted, no zombies, no panic |
 | C6 | Scale (/24 × 1,024 ports in rootless netns) | bounded memory, `--max-targets` cap enforced cleanly |
 
 ## 7. Lightness Suite
@@ -188,7 +188,7 @@ Configuration classes to record and sweep (exact baseline flags pinned in
 | ID | Metric | Method |
 | --- | --- | --- |
 | D1 | Binary size | stripped/unstripped `stat`, `size` sections; pinned baseline release binary vs BloodScan (including ~5.3 KB banner assets; excluding companion `bloodscan-mcp`) |
-| D2 | Peak memory | `wait4` rusage `ru_maxrss` for startup, 1-port, and 65k scans (including RX ring RSS if Stage 2b is built); `/proc/<pid>/smaps_rollup` PSS reserved for long/soak runs (`C2`) to avoid short-process races |
+| D2 | Peak memory | `wait4` rusage `ru_maxrss` for startup, 1-port, and 65k scans (including RX ring RSS if Stage 2b is built); `/proc/<pid>/smaps_rollup` PSS reserved for long/soak runs (C2) to avoid short-process races |
 | D3 | CPU and syscalls | user/sys CPU time from rusage; `strace -c` if available; context switches |
 | D4 | Dependencies | `ldd`, shared libraries, external processes; baseline discovery-only vs BloodScan; Nmap reported separately |
 
@@ -197,11 +197,11 @@ Configuration classes to record and sweep (exact baseline flags pinned in
 Planned files under `bench/` and `tests/`:
 
 - `bench/harness.py` — Python 3 stdlib (type hints, zero third-party deps):
-  orchestrates full-scan benchmarks (`B2`–`B9`) pinned with `taskset`,
+  orchestrates full-scan benchmarks (B2–B9) pinned with `taskset`,
   measures wall time/rusage, alternates A/B, validates output against fixture
   ground truth, writes JSONL + markdown summary.
 - `bench/microbench.c` — tiny C runner (`posix_spawn` + `CLOCK_MONOTONIC_RAW` +
-  `wait4`/`ru_maxrss`) for `B1` startup (< 5 ms) and `/bin/true` noise-floor
+  `wait4`/`ru_maxrss`) for B1 startup (< 5 ms) and `/bin/true` noise-floor
   calibration (or `hyperfine` when installed).
 - `tests/netns.sh` — rootless `unshare --user --map-root-user --net` fixtures
   (veth, TUN, tc netem, nftables DROP) exposing ground truth; reusable by CI
@@ -221,12 +221,12 @@ PR; performance benchmarks run manually on a quiet machine.
 
 ## 9. Execution Order
 
-1. Run Stage 0.5 feasibility spike (`connect` 65k on T0 vs baseline, `SimNet`,
+1. Run Stage 0.5 feasibility spike (connect 65k on T0 vs baseline, `SimNet`,
    FFI link, `POLL_BATCH = 64` check).
 2. Build rootless netns fixtures (S1–S5) and ground-truth harness.
 3. Measure noise floor (same binary 30×).
-4. Run B1, B2, B3, B9 and D1–D4 as soon as v0.1 (`connect`) exists.
-5. Repeat B1–B6, B9 and D1–D4 on v0.2 (`syn` raw L3); use B6/B9 data to decide
+4. Run B1, B2, B3, B9 and D1–D4 as soon as v0.1 (connect) exists.
+5. Repeat B1–B6, B9 and D1–D4 on v0.2 (syn raw L3); use B6/B9 data to decide
    whether Stage 2b (`AF_PACKET`) is needed.
 6. Run B7 (Nmap handoff) on v0.3 and C1–C6 stress suite on v0.4.
 7. Publish results in `BENCHMARKS.md` with exact hardware, flags and raw data.
@@ -236,8 +236,8 @@ PR; performance benchmarks run manually on a quiet machine.
 
 - CPU frequency/thermal drift → pinned CPU, performance governor, interleaved
   ABBA, medians, report variance.
-- Loopback shortcuts → test `T1` (`veth`), `T1-tun` (L3 TUN), and `T3`
-  (physical LAN) alongside `T0`.
+- Loopback shortcuts → test T1 (veth), T1-tun (L3 TUN), and T3
+  (physical LAN) alongside T0.
 - Baseline spawning Nmap/scripts → discovery uses discovery-only mode; verify
   child processes are absent; service benchmark is separate.
 - Different limits/defaults → report defaults head-to-head **and** tuned-equal
@@ -257,9 +257,9 @@ kernel, toolchain, commit hashes, date, exact commands.
 ## 12. Hypotheses to Validate (not assumptions)
 
 - **B9 all-filtered defaults:** stateless SYN (65k in-flight) should beat
-  fixed-batch baseline SYN by > 5× (~2 s vs ~22 s); `connect` with auto
+  fixed-batch baseline SYN by > 5× (~2 s vs ~22 s); connect with auto
   concurrency should beat or match baseline connect (~16 s vs ~22 s when
-  `ulimit -n ≥ 4160`).
+  `ulimit -n` ≥ 4160).
 - **T1-tun (VPN):** raw L3 SYN + link-aware 10k pps default should scan cleanly
   with higher accuracy under loss than Ethernet-only or unpaced raw scanners.
 - **Same-machine B2:** connect vs connect likely close; raw L3 SYN vs baseline

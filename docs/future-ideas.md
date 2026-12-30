@@ -18,10 +18,10 @@ code.
 | **Scripting engine** | External scripts in any language with header metadata (`tags`, `port`/`services`, `call_format`, `timeout`, placeholders `{{ip}}`, `{{port}}`, `{{each_port}}`), parallel hosts, JSON output | Lightweight post-scan hooks with header metadata/placeholders; explicit opt-in; timeouts; JSON output; sandbox/trust warnings; maybe Blood-native hook ABI later |
 | **Pipes in/out** | Targets from stdin (`-a -`), `--host-port` streaming `host:port` | Parity: stdin target lists, streaming `--host-port`, NDJSON pipelines; great for chaining into `httpx`/`nmap`/`nuclei` |
 | **Extra structured outputs** | CSV/XML (Nmap `-oX` compatible), `--no-overwrite` guard, `-o -` | Keep v1 table/JSON/NDJSON + atomic `-o FILE`; add `--csv`/`--xml` and `--no-overwrite` later |
-| **Extended scan controls** | `--closed`, `--stop-after N`, `--interval MS`, `--host-group N`, `--scan-order serial\|random` + `--seed`, `--resolver` | v1 already covers default `1-65535`, `--timeout`, `--tries`, `--concurrency auto`, link-aware `--rate auto`, `--exclude`, `--all-addresses`, `--nmap-path`, `top100`/`top1000`. Add O(1) Feistel/LCG `--scan-order random --seed`, `--closed` (`port_states`), `--stop-after`, `--interval`, `--host-group`, and custom resolver post-v1 |
+| **Extended scan controls** | `--closed`, `--stop-after N`, `--interval MS`, `--host-group N`, `--scan-order serial\|random` + `--seed`, `--resolver` | v1 already covers default 1-65535, `--timeout`, `--tries`, `--concurrency auto`, link-aware `--rate auto`, `--exclude`, `--all-addresses`, `--nmap-path`, `top100`/`top1000`. Add O(1) Feistel/LCG `--scan-order random --seed`, `--closed` (`port_states`), `--stop-after`, `--interval`, `--host-group`, and custom resolver post-v1 |
 | **Adaptive timing (`--adaptive`)** | Opt-in per-host timeout shortening, retries, batch reduction, deterministic timing module | Cut from v1 to avoid complexity/contradictions; build deterministic RTT/RTO estimation + pacing + retry budget as post-v1 `--adaptive`, validated offline via `std.sim.NetEnv` and benchmarked against baseline adaptive mode |
 | **SOCKS5 proxy** | `--proxy socks5://[user:pass@]host[:port]`, default batch 250, scripts skip, local DNS | Later optional `--proxy socks5://`; document DNS/script behavior |
-| **UDP scan** | `--udp` reports ports that answer | Moved out of v1 Stage 4; implement post-v1 with ICMP port-unreachable classification (`closed` vs `open\|filtered`) and safe service-specific payload probes |
+| **UDP scan** | `--udp` reports ports that answer | Moved out of v1 Stage 4; implement post-v1 with ICMP port-unreachable classification (closed vs open\|filtered) and safe service-specific payload probes |
 | **Host discovery (ICMP/ARP)** | Opt-in pre-scan liveness sweep on local subnets | Moved out of v1 Stage 4; add opt-in ARP/ICMP host discovery post-v1 without slowing explicit-target v1 scans |
 | **Raw IPv6 SYN** | Raw IPv6 packet socket / raw L3 IPv6 SYN | Connect IPv6 literals ship in v1 Stage 1; raw L3 IPv6 SYN (kernel handles NDP) is a Stage 4 stretch goal or cleanly post-v1 so it never blocks v1 |
 | **MCP server** | Separate optional companion MCP binary using the scanner library | Dedicated `bloodscan-mcp` workspace companion built on `pkg/mcp` (see [ai-integration-plan.md](ai-integration-plan.md)) |
@@ -45,10 +45,10 @@ code.
   offline simulation/model-checking tests (`std.sim.NetEnv` + `pkg/verify`),
   benchmarked against baseline `--adaptive`.
 - **O(1) randomized port/host order (`--scan-order random --seed N`)**:
-  Feistel/LCG permutation over `hosts × ports` with zero array allocation so
+  Feistel/LCG permutation over hosts × ports with zero array allocation so
   bursts spread across ports/hosts cleanly.
-- **UDP depth**: ICMP unreachable parsing to classify `closed` vs
-  `open|filtered`; service-specific payloads; safe rate limits.
+- **UDP depth**: ICMP unreachable parsing to classify closed vs
+  open|filtered; service-specific payloads; safe rate limits.
 - **Evasion / filtering lab options**: source port (`--source-port 53/443/80`),
   TCP options/data length, IP fragmentation, TTL, rate/jitter, decoys; clearly
   for authorized testing; document modern stateful firewall/IDS limits.

@@ -45,15 +45,25 @@ static long median_long(const long *v, size_t n) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 3) {
-        fprintf(stderr, "usage: %s <runs> <command> [args...]\n", argv[0]);
+    const char *stdout_path = "/dev/null";
+    int arg_idx = 1;
+    while (arg_idx < argc && strcmp(argv[arg_idx], "--stdout-file") == 0) {
+        if (arg_idx + 1 >= argc) {
+            fprintf(stderr, "usage: %s [--stdout-file <path>] <runs> <command> [args...]\n", argv[0]);
+            return 2;
+        }
+        stdout_path = argv[arg_idx + 1];
+        arg_idx += 2;
+    }
+    if (argc - arg_idx < 2) {
+        fprintf(stderr, "usage: %s [--stdout-file <path>] <runs> <command> [args...]\n", argv[0]);
         return 2;
     }
     char *end = NULL;
     errno = 0;
-    unsigned long long runs_ull = strtoull(argv[1], &end, 10);
-    if (errno != 0 || end == argv[1] || *end != '\0' || runs_ull == 0 || runs_ull > 1000000ULL) {
-        fprintf(stderr, "microbench: invalid runs count: %s\n", argv[1]);
+    unsigned long long runs_ull = strtoull(argv[arg_idx], &end, 10);
+    if (errno != 0 || end == argv[arg_idx] || *end != '\0' || runs_ull == 0 || runs_ull > 1000000ULL) {
+        fprintf(stderr, "microbench: invalid runs count: %s\n", argv[arg_idx]);
         return 2;
     }
     size_t runs = (size_t)runs_ull;
@@ -67,10 +77,15 @@ int main(int argc, char **argv) {
 
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    if (strcmp(stdout_path, "/dev/null") == 0) {
+        posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    } else {
+        posix_spawn_file_actions_addopen(
+            &actions, STDOUT_FILENO, stdout_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    }
     posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
 
-    char **child_argv = &argv[2];
+    char **child_argv = &argv[arg_idx + 1];
     for (size_t i = 0; i < runs; i++) {
         pid_t pid;
         int status = 0;

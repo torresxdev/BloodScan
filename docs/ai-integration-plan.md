@@ -75,7 +75,7 @@ the shared scanner library in-process:
 ### B. CLI as a pipe-friendly agent tool (secondary, works in v1)
 
 Already aligned with v1 ([schema.md](schema.md)): `--json`, `--ndjson`,
-`-o FILE`, deterministic exit codes (`0`/`1`/`2`/`130`/`143`), `--no-nmap`,
+`-o FILE`, deterministic exit codes (0/1/2/130/143), `--no-nmap`,
 `--quiet`, `--no-banner`, `--no-progress`. Agents can call `bloodscan` directly
 when MCP is unavailable, with guaranteed clean stdout.
 
@@ -140,7 +140,7 @@ sourcing) only when explicitly invoked.
 
 ## 5. Security and Safety Checklist
 
-- Explicit targets only; label `authorized only` in tool descriptions/docs;
+- Explicit targets only; label "authorized only" in tool descriptions/docs;
   optional allowlist enforcement.
 - Validation: reject malformed targets/ports, oversized lists, invalid modes,
   injection attempts in nmap args; no shell string interpolation.

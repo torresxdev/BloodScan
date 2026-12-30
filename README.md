@@ -12,17 +12,12 @@ Documentation lives in [docs/](docs/README.md):
 [test plan](docs/test-plan.md),
 [AI integration plan](docs/ai-integration-plan.md), and
 [future ideas](docs/future-ideas.md).
-Terminal UX: streaming human output, TTY progress line, and optional TTY-only
-BLOODSCAN ASCII banner (`assets/banner*.ans/.txt`, embedded as consts with
-width/color guards) are specified in
-[implementation plan](docs/implementation-plan.md#11-terminal-ux) and
-[schema.md](docs/schema.md).
 
 ## Requirements
 
 - Blood 0.0.26 (pinned in `package.blood`)
 - Clang 16+ (for native builds)
-- Linux x86-64
+- Linux x86-64 or macOS 15+ Apple Silicon (arm64)
 
 ## Development
 
@@ -35,10 +30,10 @@ blood build bloodscan.main -o bloodscan
 
 ## Roadmap
 
-- **Stage 0.5** — feasibility spike: 65k loopback connect throughput, `SimNet` timeout support, C FFI build + `POLL_BATCH` check
-- **v0.1** — Host-pure connect engine (`std.sys.Net` + `std.sys.Poll` + `TimerHeap`), auto concurrency + backpressure, link-aware defaults, human/JSON/NDJSON (`-o FILE`), TTY progress, rootless netns fixtures, CI, benchmark baseline
-- **v0.2** — stateless raw L3 IPv4 SYN engine (`AF_INET`/`SOCK_RAW` + `IP_HDRINCL`, O(1) SipHash cookies, works on Ethernet/`tun0`/`lo`, early `CAP_NET_RAW` drop); optional Stage 2b `AF_PACKET` fast path if benchmarks warrant it
-- **v0.3** — Nmap handoff (human mode only, `--nmap-path`, range compression), embedded TTY banner, and CLI polish
+- **Stage 0.5** — feasibility spike (done — GO)
+- **v0.1** — Host-pure connect engine, auto concurrency + backpressure, link-aware defaults, human/JSON/NDJSON (`-o FILE`), TTY progress, rootless netns fixtures, Linux + macOS arm64 CI, benchmarks (done)
+- **v0.2** — stateless raw L3 IPv4 SYN engine (Ethernet, `tun0`, loopback; O(1) SipHash cookies; early capability drop); optional Stage 2b AF_PACKET fast path
+- **v0.3** — Nmap handoff (human mode only), embedded TTY banner, and CLI polish
 - **v0.4** — stress hardening (C1–C6), allocation/profile audits, optional raw IPv6 SYN, packaging, and final benchmark report
 
 ## Usage Policy

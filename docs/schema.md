@@ -14,19 +14,19 @@ bloodscan <target...> [-p <ports>] [options] [-- <nmap-args...>]
 
 | Flag | Default | Notes |
 | --- | --- | --- |
-| `<target...>` | required | IPv4/IPv6 literals, IPv4 CIDR, comma lists, hostnames. **IPv6 CIDR is always rejected in v1** (`exit 2`, `invalid_target`) |
-| `-p, --ports <spec>` | `1-65535` | Single (`80`), range (`1-1024`), comma list, `top100`, `top1000` |
-| `--mode <auto\|connect\|syn>` | `auto` | `auto` = `syn` when `CAP_NET_RAW` works and all hosts are IPv4, else `connect` (always `connect` before v0.2). `syn` before v0.2 → `exit 2` (`unsupported_mode`) |
-| `--timeout <ms>` | `1000` | Per-attempt timeout, both engines |
-| `--tries <n>` | `1` | Total attempts per port, `1..=8`, both engines; only timeouts are retried |
-| `--concurrency <n\|auto>` | `auto` | Max in-flight probes, both engines; formulas in Section 3 |
-| `--rate <pps\|auto>` | `auto` | Probe pacing; `0` = unbounded (still capped by concurrency); link-aware formula in Section 3 |
+| `<target...>` | required | IPv4/IPv6 literals, IPv4 CIDR, comma lists, hostnames. **IPv6 CIDR is always rejected in v1** (exit 2, `invalid_target`) |
+| `-p, --ports <spec>` | 1-65535 | Single (80), range (1-1024), comma list, `top100`, `top1000` |
+| `--mode <auto\|connect\|syn>` | auto | auto = syn when `CAP_NET_RAW` works and all hosts are IPv4, else connect (always connect before v0.2). syn before v0.2 → exit 2 (`unsupported_mode`) |
+| `--timeout <ms>` | 1000 | Per-attempt timeout, both engines |
+| `--tries <n>` | 1 | Total attempts per port, 1..=8, both engines; only timeouts are retried |
+| `--concurrency <n\|auto>` | auto | Max in-flight probes, both engines; formulas in Section 3 |
+| `--rate <pps\|auto>` | auto | Probe pacing; 0 = unbounded (still capped by concurrency); link-aware formula in Section 3 |
 | `--exclude <list>` | empty | IPs/CIDRs removed **before** expansion |
-| `--max-targets <n>` | `1024` | Cap on scanned addresses after expansion and resolution; exceeding it → `exit 2` (`target_cap_exceeded`), never silent truncation |
+| `--max-targets <n>` | 1024 | Cap on scanned addresses after expansion and resolution; exceeding it → exit 2 (`target_cap_exceeded`), never silent truncation |
 | `--all-addresses` | off | Scan every unique A/AAAA address of a hostname (default: first IPv4, else first IPv6) |
 | `--json` | off | One JSON document on stdout; discovery only (never spawns Nmap) |
 | `--ndjson` | off | NDJSON event stream on stdout; discovery only. Mutually exclusive with `--json` |
-| `-o, --output <FILE>` | off | Tee the result output to `FILE` (Section 2); overwrites; `-o -` rejected |
+| `-o, --output <FILE>` | off | Tee the result output to FILE (Section 2); overwrites; `-o -` rejected |
 | `--no-nmap` | off | Skip Nmap handoff in human mode |
 | `--nmap-path <PATH>` | `nmap` | Nmap binary (looked up in `PATH` if not absolute) |
 | `-q, --quiet` | off | No banner, progress or warnings on stderr; skips Nmap; never suppresses results |
@@ -34,7 +34,7 @@ bloodscan <target...> [-p <ports>] [options] [-- <nmap-args...>]
 | `--no-banner` / `--banner` / `--mono` | auto | Banner rules in [implementation-plan.md](implementation-plan.md#11-terminal-ux) |
 
 Conflicting flags (`--json` + `--ndjson`, `--tries 0`, `--tries 9`, unknown
-values) → `exit 2` (`invalid_option`).
+values) → exit 2 (`invalid_option`).
 
 ## 2. Streams and Files
 
@@ -49,11 +49,11 @@ values) → `exit 2` (`invalid_option`).
   atomically (`std.sys.Fs.write_atomic`); human and NDJSON output stream
   line by line, flushed per line.
 - **Interrupts** (`SIGINT`/`SIGTERM`): in-flight probes are closed, unconcluded
-  ports are counted as `unknown`, and partial results are emitted in every mode
+  ports are counted as unknown, and partial results are emitted in every mode
   (`complete: false`; human summary marked `[interrupted]`).
 - **Broken pipe** on stdout (`EPIPE`, e.g. `--ndjson | head -n 5`): caught via
   `std.sys.SigpipeGuard`, cleans up in-flight probes, and exits cleanly with
-  code `0` (pipeline/`pipefail`-friendly, no traceback).
+  code 0 (pipeline/`pipefail`-friendly, no traceback).
 - **Ordering**: human `Open` lines and NDJSON `open_port` events are in
   completion order (compare as sets). JSON hosts follow input order (deduplicated
   by canonical IP), `open_ports` ascending.
@@ -64,25 +64,25 @@ All inputs come from `std.sys.Fs` reads (Host-pure, `MemFs`-testable):
 
 | Input | Source | Fallback |
 | --- | --- | --- |
-| `nofile_soft` | `/proc/self/limits` ("Max open files", soft) | `1024` |
-| `port_range_size` | `/proc/sys/net/ipv4/ip_local_port_range` (`hi - lo + 1`) | `28232` |
-| link type per host | longest-prefix route in `/proc/net/route` (`/proc/net/ipv6_route`) → `/sys/class/net/<if>/type` | `unknown` |
+| `nofile_soft` | `/proc/self/limits` ("Max open files", soft) | 1024 |
+| `port_range_size` | `/proc/sys/net/ipv4/ip_local_port_range` (`hi - lo + 1`) | 28232 |
+| link type per host | longest-prefix route in `/proc/net/route` (`/proc/net/ipv6_route`) → `/sys/class/net/<if>/type` | unknown |
 | conntrack headroom | `/proc/sys/net/netfilter/nf_conntrack_{count,max}` | check skipped |
 
-Link types: `loopback` (772), `ethernet` (1), `tun` (65534 `none`), `ppp`
-(512), `unknown` (anything else or lookup failure). Note: `link` reflects the
+Link types: loopback (772), ethernet (1), tun (65534, none), ppp
+(512), unknown (anything else or lookup failure). Note: `link` reflects the
 **local egress interface**, not downstream remote hops.
 
 **Effective rate** (`--rate auto`): the most conservative value among the
-scanned hosts' local egress links, treating `0` (unbounded) as `+∞` in the
-minimum (e.g. `min_rate(0, 10000) = 10000`; the result is `0` only if every
-host resolves to `0`):
+scanned hosts' local egress links, treating 0 (unbounded) as +∞ in the
+minimum (e.g. `min_rate(0, 10000) = 10000`; the result is 0 only if every
+host resolves to 0):
 
 | Link | connect | syn |
 | --- | --- | --- |
-| `loopback`, `ethernet` | `0` (bounded by concurrency) | `100000` pps |
-| `tun`, `ppp` (VPN) | `10000` pps | `10000` pps |
-| `unknown` | `0` | `50000` pps |
+| loopback, ethernet | 0 (bounded by concurrency) | 100000 pps |
+| tun, ppp (VPN) | 10000 pps | 10000 pps |
+| unknown | 0 | 50000 pps |
 
 An explicit `--rate N` is used as given.
 
@@ -90,10 +90,10 @@ An explicit `--rate N` is used as given.
 
 - connect: `ephemeral_safe_cap = min(port_range_size / 2, 4096)`;
   `connect_cap = min(max(1, nofile_soft - 64), ephemeral_safe_cap)`.
-  `auto` → `connect_cap`; an explicit `N` → `min(N, connect_cap)`.
-- syn (stateless, no fds per probe): `auto` →
-  `clamp(rate_pps * timeout_ms / 1000, 1024, 65536)`, or `65536` when the rate
-  is `0`; an explicit `N` → `min(N, 65536)`.
+  auto → `connect_cap`; an explicit N → `min(N, connect_cap)`.
+- syn (stateless, no fds per probe): auto →
+  `clamp(rate_pps * timeout_ms / 1000, 1024, 65536)`, or 65536 when the rate
+  is 0; an explicit N → `min(N, 65536)`.
 - Any clamp below an explicit request emits `concurrency_capped`.
 - The connect backpressure controller may lower the live cap temporarily
   ([implementation-plan.md](implementation-plan.md#7-scheduling-model)); the
@@ -106,17 +106,17 @@ An explicit `--rate N` is used as given.
 
 | Engine | Outcome | State |
 | --- | --- | --- |
-| connect | `TcpConnectStart.Connected` or `connect_finish` ok | `open` |
-| connect | `ECONNREFUSED`, `ECONNRESET` | `closed` |
-| connect | `ENETUNREACH`, `EHOSTUNREACH`, `EACCES`, `EPERM` | `filtered` |
-| connect | timeout on attempt `N` | `filtered` |
+| connect | `TcpConnectStart.Connected` or `connect_finish` ok | open |
+| connect | `ECONNREFUSED`, `ECONNRESET` | closed |
+| connect | `ENETUNREACH`, `EHOSTUNREACH`, `EACCES`, `EPERM` | filtered |
+| connect | timeout on attempt N | filtered |
 | connect | `EMFILE`, `ENFILE`, `EADDRNOTAVAIL`, `ENOBUFS`, `EAGAIN` | none: requeue + backpressure, never classified |
 | connect | `EINTR` | none: retry syscall |
-| syn | SYN-ACK with valid cookie | `open` |
-| syn | RST(+ACK) with valid cookie | `closed` |
-| syn | ICMP dest-unreachable (types 3 codes 0–3, 9, 10, 13) quoting a valid probe | `filtered` |
-| syn | no valid reply after attempt `N` | `filtered` |
-| both | not concluded when the scan is interrupted or aborted | `unknown` |
+| syn | SYN-ACK with valid cookie | open |
+| syn | RST(+ACK) with valid cookie | closed |
+| syn | ICMP dest-unreachable (types 3 codes 0–3, 9, 10, 13) quoting a valid probe | filtered |
+| syn | no valid reply after attempt N | filtered |
+| both | not concluded when the scan is interrupted or aborted | unknown |
 
 Packets failing cookie validation are dropped silently.
 
@@ -143,11 +143,11 @@ Open [dead:beef::1]:443
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Scan completed cleanly (warnings such as `nmap_missing` still exit `0`), or stdout broken pipe (`EPIPE`) caught cleanly |
-| `1` | Runtime error: `resolve_failed` (before scanning), `cap_net_raw_required` with `--mode syn`, `output_write_failed`, `backpressure_abort`, `nmap_failed` |
-| `2` | Usage/validation error: `invalid_option`, `invalid_target`, `invalid_port`, `unsupported_mode`, `target_cap_exceeded` |
-| `130` | Interrupted by `SIGINT` (partial results emitted) |
-| `143` | Terminated by `SIGTERM` (partial results emitted) |
+| 0 | Scan completed cleanly (warnings such as `nmap_missing` still exit 0), or stdout broken pipe (`EPIPE`) caught cleanly |
+| 1 | Runtime error: `resolve_failed` (before scanning), `cap_net_raw_required` with `--mode syn`, `output_write_failed`, `backpressure_abort`, `nmap_failed` |
+| 2 | Usage/validation error: `invalid_option`, `invalid_target`, `invalid_port`, `unsupported_mode`, `target_cap_exceeded` |
+| 130 | Interrupted by `SIGINT` (partial results emitted) |
+| 143 | Terminated by `SIGTERM` (partial results emitted) |
 
 ## 7. JSON Output (`--json`)
 
@@ -193,7 +193,7 @@ Rules:
 
 - `targets` = inputs exactly as given; `hosts[].ip` = scanned addresses;
   `hosts[].hostnames` = inputs that resolved to that address.
-- `engine` = actual engine; `requested_mode` = `auto`, `connect` or `syn`.
+- `engine` = actual engine; `requested_mode` = `"auto"`, `"connect"`, or `"syn"`.
 - `options.concurrency` and `options.rate_pps` are the **effective** values.
 - `counts` always present; `open_ports` ascending; target-derived strings are
   JSON-escaped with control bytes stripped.
