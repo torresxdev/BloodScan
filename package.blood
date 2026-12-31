@@ -16,7 +16,7 @@ Package {
             "bs_raw_src_ip",
             "bs_raw_close",
         ]
-        linux: Link {
+        common: Link {
             c_sources: ["csrc/raw_sock.c"]
             include_dirs: ["csrc"]
         }

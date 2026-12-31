@@ -1,36 +1,27 @@
 namespace bloodscan.net
 
-/// Linux raw L3 socket primitives implemented in `csrc/raw_sock.c`.
+/// Raw L3 socket primitives implemented in `csrc/raw_sock.c` (Linux) with
+/// `EOPNOTSUPP` stubs on other platforms.
 /// Negative C return values are surfaced as `std.os.Errno` failures.
 pub extern service RawSockSys {
-    @target(os: "linux")
     priv fn probe() -> i32 fails { std.os.Errno } = "bs_raw_probe";
 
-    @target(os: "linux")
     priv fn drop_net_raw(set_no_new_privs: i32) -> i32 fails { std.os.Errno } = "bs_cap_drop_net_raw";
 
-    @target(os: "linux")
     priv fn open_tx() -> i32 fails { std.os.Errno } = "bs_raw_open_tx";
 
-    @target(os: "linux")
     priv fn open_rx_tcp(port_lo: u32, port_hi: u32) -> i32 fails { std.os.Errno } = "bs_raw_open_rx_tcp";
 
-    @target(os: "linux")
     priv fn open_rx_icmp() -> i32 fails { std.os.Errno } = "bs_raw_open_rx_icmp";
 
-    @target(os: "linux")
     priv fn set_nonblocking(fd: i32) -> i32 fails { std.os.Errno } = "bs_raw_set_nonblocking";
 
-    @target(os: "linux")
     priv fn send(fd: i32, pkt: [u8], dst_ip_host: u32) -> i64 fails { std.os.Errno } = "bs_raw_send";
 
-    @target(os: "linux")
     priv fn recv(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "bs_raw_recv";
 
-    @target(os: "linux")
     priv fn src_ip(dst_ip_host: u32, mut out_src_ip_host: u32) -> i32 fails { std.os.Errno } = "bs_raw_src_ip";
 
-    @target(os: "linux")
     priv fn close(fd: i32) -> i32 fails { std.os.Errno } = "bs_raw_close";
 }
 

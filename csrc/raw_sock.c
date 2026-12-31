@@ -1,6 +1,11 @@
 #define _GNU_SOURCE
-
 #include "raw_sock.h"
+
+#include <errno.h>
+#include <stdint.h>
+
+#ifdef __linux__
+
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -225,3 +230,60 @@ int32_t bs_raw_close(int32_t fd) {
     }
     return 0;
 }
+
+#else
+int32_t bs_raw_probe(void) {
+    return -EOPNOTSUPP;
+}
+
+int32_t bs_cap_drop_net_raw(int32_t set_no_new_privs) {
+    (void)set_no_new_privs;
+    return -EOPNOTSUPP;
+}
+
+int32_t bs_raw_open_tx(void) {
+    return -EOPNOTSUPP;
+}
+
+int32_t bs_raw_open_rx_tcp(uint32_t port_lo, uint32_t port_hi) {
+    (void)port_lo;
+    (void)port_hi;
+    return -EOPNOTSUPP;
+}
+
+int32_t bs_raw_open_rx_icmp(void) {
+    return -EOPNOTSUPP;
+}
+
+int32_t bs_raw_set_nonblocking(int32_t fd) {
+    (void)fd;
+    return -EOPNOTSUPP;
+}
+
+int64_t bs_raw_send(int32_t fd, const uint8_t *pkt, uint64_t len, uint32_t dst_ip_host) {
+    (void)fd;
+    (void)pkt;
+    (void)len;
+    (void)dst_ip_host;
+    return -EOPNOTSUPP;
+}
+
+int64_t bs_raw_recv(int32_t fd, uint8_t *buf, uint64_t cap) {
+    (void)fd;
+    (void)buf;
+    (void)cap;
+    return -EOPNOTSUPP;
+}
+
+int32_t bs_raw_src_ip(uint32_t dst_ip_host, uint32_t *out_src_ip_host) {
+    (void)dst_ip_host;
+    (void)out_src_ip_host;
+    return -EOPNOTSUPP;
+}
+
+int32_t bs_raw_close(int32_t fd) {
+    (void)fd;
+    return -EOPNOTSUPP;
+}
+
+#endif

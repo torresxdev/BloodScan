@@ -91,8 +91,6 @@ jobs:
 
   checks-macos:
     name: Check, test, lint, build (macos-arm64)
-    # macOS runners are slow/expensive; run them on demand only.
-    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-15
     steps:
       - name: Checkout
@@ -193,8 +191,22 @@ jobs:
               assert h["counts"]["open"] == 3, h
               assert h["counts"]["closed"] == 17, h
               assert h["counts"]["filtered"] == 0, h
-              syn = subprocess.run(["./bloodscan", "127.0.0.1", "--mode", "syn"], capture_output=True, text=True)
-              assert syn.returncode == 2, syn.returncode
+              syn = subprocess.run(
+                  ["./bloodscan", "127.0.0.1", "--mode", "syn"],
+                  capture_output=True,
+                  text=True,
+              )
+              assert syn.returncode == 1, syn.returncode
+              assert "cap_net_raw_required" in syn.stderr, syn.stderr
+              auto_raw = subprocess.check_output([
+                  "./bloodscan", "127.0.0.1",
+                  "-p", "19101-19120",
+                  "--mode", "auto", "--json", "--no-banner", "--no-progress",
+                  "--no-nmap",
+              ], text=True)
+              auto_doc = json.loads(auto_raw)
+              assert auto_doc["engine"] == "connect", auto_doc["engine"]
+              assert auto_doc["warnings"] == [], auto_doc["warnings"]
               print("macOS arm64 smoke PASS:", h["open_ports"], h["counts"])
           finally:
               srv.terminate()
