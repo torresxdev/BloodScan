@@ -335,16 +335,27 @@ ceiling):
 Acceptance: handoff matches direct nmap on fixtures (IPv4/IPv6); structured
 modes never spawn nmap; gates green.
 
-### Stage 4 — v0.4 Hardening, performance, packaging
+### Stage 4 — v0.4 Hardening, performance, packaging (implemented; T3/B4 pending hardware)
 
 1. Stress suite C1–C6, malformed-response resilience, signal cleanup,
-   `std.SecureMap` audit for attacker-controlled keys.
+   `std.SecureMap` audit for attacker-controlled keys. Implemented in
+   `tests/stress.sh` + `tests/raw_responder.py`; deterministic malformed/odd
+   packet, cookie and JSON escaping tests added; no attacker-controlled
+   `SecureMap` insertions exist.
 2. `blood profile --alloc --heap-live`, `blood bench`, ring/RSS sizing,
-   decision on `SO_LINGER` from S3/C2 data.
-3. Raw IPv6 SYN (raw L3 makes this mostly codec work; no NDP needed) as a
-   stretch goal; otherwise documented as post-v1 with auto → connect for IPv6.
-4. Packaging: stripped release binary, `setcap cap_net_raw+ep` docs, security
-   notes, final `BENCHMARKS.md` against every Section 1 target.
+   decision on `SO_LINGER` from S3/C2 data. Recorded in
+   [profile-notes.md](profile-notes.md); the per-probe SYN packet allocation was
+   removed via `build_syn_into` + a reused scratch buffer; C2 soak found and
+   fixed `/proc/net/tcp` scan-state RSS growth; TIME_WAIT does not justify
+   `SO_LINGER`.
+3. Raw IPv6 SYN (raw L3 makes this mostly codec work; no NDP needed) — deferred
+   post-v1; `--mode auto` continues to use connect for IPv6 targets.
+4. Packaging: stripped release binary via `scripts/build-release.sh`
+   (`--release --opt=z` + format-aware strip), `setcap cap_net_raw+ep` and
+   security notes in [security.md](security.md), update/release workflows and
+   Stage 4 measurements in [BENCHMARKS.md](../BENCHMARKS.md). Physical-LAN T3
+   and B4/T2 loss benchmarks remain pending on hardware; T1 veth/T1-tun SYN
+   results and D1/D2 are recorded.
 
 ### Stage 5 — v1.0
 
@@ -405,10 +416,12 @@ never interleave. Cleared on completion.
 
 ## 12. Immediate Next Steps
 
-1. Start **Stage 4 (v0.4 Hardening, performance, packaging)**: stress suite
-   C1–C6, malformed-response resilience, `blood profile`/allocation audit,
-   physical LAN benchmarks B2/B6/B9, optional raw IPv6 SYN, release packaging
-   and `setcap cap_net_raw+ep` docs.
+1. Run the pending hardware benchmarks: T3 physical-LAN B2/B6/B9 and B4/T2
+   loss/delay accuracy (`--tries 2`), then append them to `BENCHMARKS.md`.
+2. Move into **Stage 5 (v1.0)**: stable CLI/schema, reproducible release
+   verification, fuzz automation in CI, and final packaging/docs polish;
+   optional raw IPv6 SYN and Stage 2b `AF_PACKET` remain post-v1 unless new
+   benchmark data justifies them.
 
 ## 13. Post-v1 Direction
 

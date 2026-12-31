@@ -187,6 +187,12 @@ Configuration classes to record and sweep (exact baseline flags pinned in
 | C5 | Limited resources (`ulimit -v`, busy sibling CPU, `SIGINT`/`SIGTERM`, broken pipe) | clean exit (130/143/pipe), partial results emitted, no zombies, no panic |
 | C6 | Scale (/24 × 1,024 ports in rootless netns) | bounded memory, `--max-targets` cap enforced cleanly |
 
+Implemented in `tests/stress.sh` (`--quick` default / `--full`, optional
+`--suites C1,...` and tunables; Python stdlib adversarial responder in
+`tests/raw_responder.py`). C2 reports RSS/fd/time stability and TIME_WAIT;
+the `SO_LINGER` verdict is recorded from those results. Suites needing
+missing tools (`tc`, `nft`) report SKIP explicitly rather than silently passing.
+
 ## 7. Lightness Suite
 
 | ID | Metric | Method |
@@ -203,7 +209,9 @@ Planned files under `bench/` and `tests/`:
 - `bench/harness.py` — Python 3 stdlib (type hints, zero third-party deps):
   orchestrates full-scan benchmarks (B2–B9) pinned with `taskset`,
   measures wall time/rusage, alternates A/B, validates output against fixture
-  ground truth, writes JSONL + markdown summary.
+  ground truth, writes JSONL + markdown summary. Supports
+  `--mode connect|syn|both`, `--topology loopback|veth|tun`, strict `CAP_NET_RAW`
+  preflight, engine-field verification, and input-hook nftables B9 fixtures.
 - `bench/microbench.c` — tiny C runner (`posix_spawn` + `CLOCK_MONOTONIC_RAW` +
   `wait4`/`ru_maxrss`) for B1 startup (< 5 ms) and `/bin/true` noise-floor
   calibration (or `hyperfine` when installed).
@@ -213,6 +221,13 @@ Planned files under `bench/` and `tests/`:
 - `tests/fixture_server.py` — opens known IPv4/IPv6 listener ports inside the
   fixture.
 - `tests/fake_nmap.sh` — nmap stub capturing argv for handoff tests.
+- `tests/stress.sh` — rootless C1–C6 stress/robustness runner (`--quick`/`--full`).
+- `tests/raw_responder.py` — rootless AF_PACKET SYN capture and raw
+  TCP/ICMP adversarial injection helper for C3.
+- `scripts/build-release.sh` — reproducible stripped release binary builder
+  (`--release --opt=z`, format-aware strip, size/SHA-256/version summary).
+- `docs/security.md` — privilege model, `setcap cap_net_raw+ep`, Nmap handoff.
+- `docs/profile-notes.md` — `blood profile --alloc --heap-live` audit notes.
 - `bench/README.md` — pinned baseline version/SHA-256 and exact discovery-only
   vs handoff command lines.
 - `bench/results/<date>-<host>/` — `environment.json`, `runs.jsonl`,
