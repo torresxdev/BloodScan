@@ -22,6 +22,7 @@ import resource
 import shlex
 import shutil
 import socket
+import stat
 import statistics
 import subprocess
 import sys
@@ -67,6 +68,56 @@ VETH_PARENT = "bsv0"
 VETH_PEER = "bsv1"
 VETH_PARENT_IP = "10.77.0.1"
 VETH_TARGET_DEFAULT = "10.77.0.2"
+TUN_PARENT = "bstun0"
+TUN_PEER = "bstun1"
+TUN_PARENT_IP = "10.88.0.1/24"
+TUN_TARGET_DEFAULT = "10.88.0.2"
+MODES = ("connect", "syn")
+CAP_NET_RAW_BIT = 13
+TUN_BRIDGE_CODE = """
+import fcntl
+import os
+import select
+import struct
+import sys
+
+TUNSETIFF = 0x400454CA
+IFF_TUN = 0x0001
+IFF_NO_PI = 0x1000
+
+ready_path, parent_name, peer_name = sys.argv[1:4]
+
+def attach(name):
+    fd = os.open("/dev/net/tun", os.O_RDWR)
+    try:
+        ifr = struct.pack("16sH", name.encode("ascii"), IFF_TUN | IFF_NO_PI)
+        fcntl.ioctl(fd, TUNSETIFF, ifr)
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+parent_fd = attach(parent_name)
+peer_fd = attach(peer_name)
+tmp_path = f"{ready_path}.{os.getpid()}.tmp"
+with open(tmp_path, "w", encoding="utf-8") as handle:
+    handle.write("ready\\n")
+os.replace(tmp_path, ready_path)
+peer_of = {parent_fd: peer_fd, peer_fd: parent_fd}
+while True:
+    readable, _, _ = select.select([parent_fd, peer_fd], [], [])
+    for fd in readable:
+        try:
+            packet = os.read(fd, 65536)
+        except OSError:
+            continue
+        if not packet:
+            continue
+        try:
+            os.write(peer_of[fd], packet)
+        except OSError:
+            continue
+"""
 
 
 @dataclass(frozen=True)
@@ -205,6 +256,15 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         help="Comma-separated benchmark IDs (default: B1,B2,B3,B9)",
     )
     parser.add_argument(
+        "--mode",
+        choices=("connect", "syn", "both"),
+        default="connect",
+        help=(
+            "Engine mode: connect, syn (raw L3; needs CAP_NET_RAW), or both "
+            "(default: connect)"
+        ),
+    )
+    parser.add_argument(
         "--runs",
         type=int,
         default=None,
@@ -219,14 +279,20 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=1337, help="Bootstrap RNG base seed")
     parser.add_argument(
         "--topology",
-        choices=("loopback", "veth"),
+        choices=("loopback", "veth", "tun"),
         default="loopback",
-        help="Network topology (default: loopback; veth requires rootless netns)",
+        help=(
+            "Network topology (default: loopback; veth and tun require a "
+            "rootless netns)"
+        ),
     )
     parser.add_argument(
         "--target",
         default=None,
-        help="Target IP (default: 127.0.0.1 for loopback, 10.77.0.2 for veth)",
+        help=(
+            "Target IP (default: 127.0.0.1 for loopback, 10.77.0.2 for veth, "
+            "10.88.0.2 for tun)"
+        ),
     )
     parser.add_argument(
         "--results-dir",
@@ -239,6 +305,8 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         help="Allow running even if BASELINE_BIN SHA-256 does not match PINNED_BASELINE_SHA256",
     )
     parser.add_argument("--veth-child", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--tun-child", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--child-iface", default=None, help=argparse.SUPPRESS)
     parser.add_argument("--child-entered", default=None, help=argparse.SUPPRESS)
     parser.add_argument("--child-ready", default=None, help=argparse.SUPPRESS)
     parser.add_argument("--child-ports", default="", help=argparse.SUPPRESS)
@@ -246,13 +314,15 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def veth_child_main(args: argparse.Namespace) -> int:
+def netns_child_main(args: argparse.Namespace) -> int:
     if not args.child_entered or not args.child_ready or not args.child_target:
-        print("harness: missing --veth-child arguments", file=sys.stderr)
+        print("harness: missing child-netns arguments", file=sys.stderr)
         return 2
     if not FIXTURE_SERVER.is_file():
         print(f"harness: fixture server missing: {FIXTURE_SERVER}", file=sys.stderr)
         return 1
+    iface = args.child_iface or (TUN_PEER if args.tun_child else VETH_PEER)
+    require_arphrd_none = bool(args.tun_child)
     try:
         Path(args.child_entered).write_text("entered\n", encoding="utf-8")
         ip_bin = resolve_command("ip")
@@ -260,7 +330,7 @@ def veth_child_main(args: argparse.Namespace) -> int:
         deadline = time.monotonic() + 5.0
         while True:
             present = subprocess.run(
-                [ip_bin, "link", "show", VETH_PEER],
+                [ip_bin, "link", "show", iface],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 check=False,
@@ -268,26 +338,39 @@ def veth_child_main(args: argparse.Namespace) -> int:
             if present:
                 break
             if time.monotonic() >= deadline:
-                print(f"harness: {VETH_PEER} did not appear in child netns", file=sys.stderr)
+                print(f"harness: {iface} did not appear in child netns", file=sys.stderr)
                 return 1
             time.sleep(0.05)
+        if require_arphrd_none:
+            detail = subprocess.run(
+                [ip_bin, "-d", "link", "show", "dev", iface],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            if "link/none" not in detail.stdout:
+                print(
+                    f"harness: {iface} is not ARPHRD_NONE (expected link/none)",
+                    file=sys.stderr,
+                )
+                return 1
         subprocess.run(
-            [ip_bin, "addr", "add", f"{args.child_target}/24", "dev", VETH_PEER],
+            [ip_bin, "addr", "add", f"{args.child_target}/24", "dev", iface],
             check=True,
             capture_output=True,
             text=True,
         )
         subprocess.run(
-            [ip_bin, "link", "set", VETH_PEER, "up"],
+            [ip_bin, "link", "set", iface, "up"],
             check=True,
             capture_output=True,
             text=True,
         )
     except subprocess.CalledProcessError as exc:
-        print(f"harness: veth child setup failed: {exc.stderr or exc}", file=sys.stderr)
+        print(f"harness: child-netns setup failed: {exc.stderr or exc}", file=sys.stderr)
         return 1
     except OSError as exc:
-        print(f"harness: veth child setup failed: {exc}", file=sys.stderr)
+        print(f"harness: child-netns setup failed: {exc}", file=sys.stderr)
         return 1
     os.execv(
         sys.executable,
@@ -332,8 +415,14 @@ class Fixture:
         self.expected_open_ports = sorted(self.ports)
         self._tmp: Path | None = None
         self._proc: subprocess.Popen[bytes] | None = None
+        self._bridge_proc: subprocess.Popen[bytes] | None = None
         self._veth_created = False
+        self._tun_created = False
         self._stderr_path: Path | None = None
+
+    @property
+    def child_pid(self) -> int | None:
+        return self._proc.pid if self._proc is not None else None
 
     def _read_ready(self, ready: Path) -> None:
         try:
@@ -357,8 +446,12 @@ class Fixture:
         try:
             if self.topology == "loopback":
                 self._start_loopback()
-            else:
+            elif self.topology == "veth":
                 self._start_veth()
+            elif self.topology == "tun":
+                self._start_tun()
+            else:
+                raise RuntimeError(f"unknown topology: {self.topology}")
         except Exception:
             self.stop()
             raise
@@ -470,21 +563,141 @@ class Fixture:
             raise RuntimeError(f"veth fixture_server failed to become ready: {detail.strip()}")
         self._read_ready(ready)
 
-    def stop(self) -> None:
-        if self._proc is not None:
-            if self._proc.poll() is None:
-                self._proc.terminate()
+    def _start_tun(self) -> None:
+        assert self._tmp is not None
+        tun_dev = Path("/dev/net/tun")
+        try:
+            is_char = stat.S_ISCHR(tun_dev.stat().st_mode)
+        except OSError:
+            is_char = False
+        if not is_char:
+            raise RuntimeError("/dev/net/tun is missing or not a character device")
+        try:
+            iface = ipaddress.ip_interface(f"{self.target}/24")
+        except ValueError as exc:
+            raise RuntimeError(f"invalid tun target IP: {self.target}") from exc
+        if iface.version != 4:
+            raise RuntimeError("tun topology currently requires an IPv4 target")
+        parent_ip = iface.network.network_address + 1
+        if str(parent_ip) == str(iface.ip):
+            parent_ip = iface.network.network_address + 2
+        parent_cidr = f"{parent_ip}/24"
+
+        ip_bin = resolve_command("ip")
+        unshare_bin = resolve_command("unshare")
+
+        def ip_run(args: list[str], check: bool = True) -> subprocess.CompletedProcess[str]:
+            proc = subprocess.run(
+                [ip_bin, *args],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+            )
+            if check and proc.returncode != 0:
+                raise RuntimeError(
+                    f"ip {' '.join(args)} failed: {proc.stderr.strip()} "
+                    "(tun topology requires CAP_NET_ADMIN; run inside "
+                    "`unshare --user --map-root-user --net`)"
+                )
+            return proc
+
+        for name in (TUN_PARENT, TUN_PEER):
+            if ip_run(["link", "show", name], check=False).returncode == 0:
+                raise RuntimeError(
+                    f"interface {name} already exists; run in a fresh rootless netns"
+                )
+        ip_run(["tuntap", "add", "dev", TUN_PARENT, "mode", "tun"])
+        self._tun_created = True
+        ip_run(["tuntap", "add", "dev", TUN_PEER, "mode", "tun"])
+
+        bridge_ready = self._tmp / "tun-bridge-ready"
+        bridge_err_path = self._tmp / "tun-bridge.stderr"
+        with open(bridge_err_path, "wb") as err:
+            self._bridge_proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    TUN_BRIDGE_CODE,
+                    str(bridge_ready),
+                    TUN_PARENT,
+                    TUN_PEER,
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=err,
+            )
+        if not wait_for_nonempty_file(bridge_ready, self._bridge_proc, 5.0):
+            detail = read_text(bridge_err_path) or ""
+            raise RuntimeError(f"TUN bridge failed to attach: {detail.strip()}")
+
+        entered = self._tmp / "entered"
+        ready = self._tmp / "ready.json"
+        self._stderr_path = self._tmp / "fixture.stderr"
+        ports_csv = ",".join(str(p) for p in self.ports)
+        child_cmd = [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "--tun-child",
+            "--child-iface",
+            TUN_PEER,
+            "--child-entered",
+            str(entered),
+            "--child-ready",
+            str(ready),
+            "--child-ports",
+            ports_csv,
+            "--child-target",
+            self.target,
+        ]
+        with open(self._stderr_path, "wb") as err:
+            self._proc = subprocess.Popen(
+                [unshare_bin, "--net", *child_cmd],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=err,
+            )
+        if not wait_for_nonempty_file(entered, self._proc, 5.0):
+            detail = read_text(self._stderr_path) or ""
+            raise RuntimeError(
+                f"failed to enter TUN child netns via unshare --net: {detail.strip()}"
+            )
+        try:
+            ip_run(["link", "set", TUN_PEER, "netns", str(self._proc.pid)])
+        except RuntimeError as exc:
+            raise RuntimeError(
+                f"failed to move {TUN_PEER} into child netns: {exc}"
+            ) from exc
+        ip_run(["addr", "add", parent_cidr, "dev", TUN_PARENT])
+        ip_run(["link", "set", TUN_PARENT, "up"])
+        if not wait_for_nonempty_file(ready, self._proc, 5.0):
+            detail = read_text(self._stderr_path) or ""
+            raise RuntimeError(f"TUN fixture_server failed to become ready: {detail.strip()}")
+        self._read_ready(ready)
+
+    @staticmethod
+    def _stop_proc(proc: subprocess.Popen[bytes] | None) -> None:
+        if proc is None:
+            return
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
                 try:
-                    self._proc.wait(timeout=3.0)
+                    proc.wait(timeout=2.0)
                 except subprocess.TimeoutExpired:
-                    self._proc.kill()
-                    try:
-                        self._proc.wait(timeout=2.0)
-                    except subprocess.TimeoutExpired:
-                        pass
-            self._proc = None
+                    pass
+
+    def stop(self) -> None:
+        self._stop_proc(self._proc)
+        self._proc = None
+        self._stop_proc(self._bridge_proc)
+        self._bridge_proc = None
+        ip_bin = shutil.which("ip")
         if self._veth_created:
-            ip_bin = shutil.which("ip")
             if ip_bin:
                 subprocess.run(
                     [ip_bin, "link", "del", VETH_PARENT],
@@ -494,23 +707,43 @@ class Fixture:
                     check=False,
                 )
             self._veth_created = False
+        if self._tun_created:
+            if ip_bin:
+                for name in (TUN_PEER, TUN_PARENT):
+                    subprocess.run(
+                        [ip_bin, "link", "del", name],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )
+            self._tun_created = False
         if self._tmp is not None:
             shutil.rmtree(self._tmp, ignore_errors=True)
             self._tmp = None
 
 
-class OutputDropFilter:
-    """nftables output-chain DROP for all TCP ports (B9 all-filtered fixture)."""
+class IngressDropFilter:
+    """nftables input-chain DROP for all TCP ports (B9 all-filtered fixture).
 
-    def __init__(self, port_range: str = "1-65535") -> None:
+    The rule drops probes on the target's input hook (matching the functional
+    S4 fixture in tests/netns.sh). For veth/tun topologies the target lives in
+    a child netns and the rule is installed there via nsenter. An output-hook
+    DROP in the scanner netns would make raw-socket sendto() return EPERM on
+    dropped probes instead of modelling a filtered target.
+    """
+
+    def __init__(self, port_range: str = "1-65535", namespace_pid: int | None = None) -> None:
         self.port_range = port_range
+        self.namespace_pid = namespace_pid
         self.table = f"bloodscan_bench_{os.getpid()}"
         self._nft: str | None = None
+        self._prefix: list[str] = []
 
     def _run_nft(self, args: Sequence[str], check: bool = True) -> subprocess.CompletedProcess[str]:
         assert self._nft is not None
         proc = subprocess.run(
-            [self._nft, *args],
+            [*self._prefix, self._nft, *args],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -532,13 +765,21 @@ class OutputDropFilter:
             raise RuntimeError(
                 "nft is required for B9 all-filtered mode; install nftables"
             ) from exc
+        if self.namespace_pid is not None:
+            try:
+                nsenter = resolve_command("nsenter")
+            except RuntimeError as exc:
+                raise RuntimeError(
+                    "nsenter is required to install the B9 filter in the target netns"
+                ) from exc
+            self._prefix = [nsenter, "-t", str(self.namespace_pid), "-n"]
         try:
             self._run_nft(["delete", "table", "inet", self.table], check=False)
             self._run_nft(["add", "table", "inet", self.table])
             self._run_nft(
                 [
-                    f"add chain inet {self.table} output "
-                    "{ type filter hook output priority 0; policy accept; }"
+                    f"add chain inet {self.table} input "
+                    "{ type filter hook input priority 0; policy accept; }"
                 ]
             )
             self._run_nft(
@@ -547,7 +788,7 @@ class OutputDropFilter:
                     "rule",
                     "inet",
                     self.table,
-                    "output",
+                    "input",
                     "tcp",
                     "dport",
                     self.port_range,
@@ -562,6 +803,7 @@ class OutputDropFilter:
         if self._nft is not None:
             self._run_nft(["delete", "table", "inet", self.table], check=False)
             self._nft = None
+            self._prefix = []
 
 
 def abba_sequence(runs: int) -> list[str]:
@@ -574,10 +816,18 @@ def abba_sequence(runs: int) -> list[str]:
     return sequence
 
 
-def parse_bloodscan_json(stdout: str, target: str) -> list[int]:
+def parse_bloodscan_json(
+    stdout: str,
+    target: str,
+    expected_engine: str | None = None,
+    expect_all_filtered: bool = False,
+) -> list[int]:
     doc = json.loads(stdout)
     if not isinstance(doc, dict):
         raise ValueError("BloodScan JSON root is not an object")
+    engine = doc.get("engine")
+    if expected_engine is not None and engine != expected_engine:
+        raise ValueError(f"BloodScan engine={engine!r}, expected {expected_engine!r}")
     hosts = doc.get("hosts")
     if not isinstance(hosts, list):
         raise ValueError("BloodScan JSON missing hosts list")
@@ -591,8 +841,30 @@ def parse_bloodscan_json(stdout: str, target: str) -> list[int]:
     if not isinstance(raw_ports, list) or not all(isinstance(p, int) for p in raw_ports):
         raise ValueError(f"invalid open_ports: {raw_ports!r}")
     counts = host.get("counts")
-    if isinstance(counts, dict) and counts.get("open") != len(raw_ports):
-        raise ValueError(f"counts.open={counts.get('open')!r} != len(open_ports)={len(raw_ports)}")
+    if isinstance(counts, dict):
+        if counts.get("open") != len(raw_ports):
+            raise ValueError(
+                f"counts.open={counts.get('open')!r} != len(open_ports)={len(raw_ports)}"
+            )
+        parts = [counts.get(k) for k in ("open", "closed", "filtered", "unknown")]
+        if all(isinstance(v, int) for v in parts) and isinstance(counts.get("scanned"), int):
+            if sum(parts) != counts["scanned"]:  # type: ignore[arg-type]
+                raise ValueError(
+                    f"counts sum {sum(parts)} != scanned={counts.get('scanned')!r}"
+                )
+        if expect_all_filtered:
+            if (
+                counts.get("filtered") != counts.get("scanned")
+                or counts.get("open") != 0
+                or counts.get("closed") != 0
+                or counts.get("unknown") != 0
+            ):
+                raise ValueError(
+                    "filtered fixture expected all ports filtered, got "
+                    f"counts={counts!r}"
+                )
+    elif expect_all_filtered:
+        raise ValueError("filtered fixture missing counts object")
     return sorted(raw_ports)
 
 
@@ -832,7 +1104,10 @@ def build_commands(
     target: str,
     bloodscan_bin: str,
     baseline_bin: str,
+    mode: str = "connect",
 ) -> dict[str, list[str]]:
+    if mode not in MODES:
+        raise ValueError(f"unsupported benchmark mode: {mode!r}")
     if spec.id == "B1":
         bs_port_args = ["-p", str(B1_PORT)]
         base_port_args = ["-p", str(B1_PORT)]
@@ -842,13 +1117,27 @@ def build_commands(
     else:
         bs_port_args = ["-p", "1-65535"]
         base_port_args = ["-r", "1-65535"]
+    baseline_cmd = [
+        baseline_bin,
+        "-a",
+        target,
+        "-n",
+        *base_port_args,
+        "-g",
+        "-t",
+        str(BASELINE_TIMEOUT_MS),
+        "--ulimit",
+        str(BASELINE_ULIMIT),
+    ]
+    if mode == "syn":
+        baseline_cmd.extend(["--scan-type", "syn"])
     return {
         "bloodscan": [
             bloodscan_bin,
             target,
             *bs_port_args,
             "--mode",
-            "connect",
+            mode,
             "--timeout",
             str(BLOODSCAN_TIMEOUT_MS),
             "--json",
@@ -856,18 +1145,7 @@ def build_commands(
             "--no-progress",
             "--no-nmap",
         ],
-        "baseline": [
-            baseline_bin,
-            "-a",
-            target,
-            "-n",
-            *base_port_args,
-            "-g",
-            "-t",
-            str(BASELINE_TIMEOUT_MS),
-            "--ulimit",
-            str(BASELINE_ULIMIT),
-        ],
+        "baseline": baseline_cmd,
     }
 
 
@@ -934,6 +1212,18 @@ def bootstrap_ci_medians(
         boot_medians.append(median_sorted(sample_diffs))
     boot_medians.sort()
     return quantile_sorted(boot_medians, 0.025), quantile_sorted(boot_medians, 0.975)
+
+
+def has_cap_net_raw() -> bool:
+    status = read_text("/proc/self/status") or ""
+    for line in status.splitlines():
+        if line.startswith("CapEff:"):
+            try:
+                value = int(line.split(":", 1)[1].strip(), 16)
+            except ValueError:
+                return False
+            return bool(value & (1 << CAP_NET_RAW_BIT))
+    return False
 
 
 def collect_environment(
@@ -1041,6 +1331,8 @@ def collect_environment(
         },
         "topology": args.topology,
         "target": target,
+        "mode": args.mode,
+        "cap_net_raw": has_cap_net_raw(),
         "benchmarks_requested": [b.id for b in benches],
         "runs_per_tool_override": args.runs,
         "warmup": args.warmup,
@@ -1053,6 +1345,7 @@ def append_run_entry(
     handle: object,
     *,
     spec: BenchSpec,
+    mode: str,
     topology: str,
     target: str,
     tool: str,
@@ -1065,6 +1358,7 @@ def append_run_entry(
     entry: dict[str, object] = {
         "timestamp_utc": utc_now(),
         "benchmark": spec.id,
+        "mode": mode,
         "topology": topology,
         "target": target,
         "tool": tool,
@@ -1094,6 +1388,7 @@ def run_benchmark(
     spec: BenchSpec,
     args: argparse.Namespace,
     *,
+    mode: str,
     target: str,
     bloodscan_bin: str,
     baseline_bin: str,
@@ -1106,10 +1401,12 @@ def run_benchmark(
         raise ValueError("runs per tool must be >= 1")
     if args.warmup < 0:
         raise ValueError("warmup must be >= 0")
-    commands = build_commands(spec, target, bloodscan_bin, baseline_bin)
+    commands = build_commands(spec, target, bloodscan_bin, baseline_bin, mode)
     expected = sorted(spec.fixture_ports)
     parsers: dict[str, Callable[[str], list[int]]] = {
-        "bloodscan": lambda out: parse_bloodscan_json(out, target),
+        "bloodscan": lambda out: parse_bloodscan_json(
+            out, target, expected_engine=mode, expect_all_filtered=spec.filtered
+        ),
         "baseline": lambda out: parse_baseline_greppable(out, target),
     }
     measured: dict[str, list[float]] = {"bloodscan": [], "baseline": []}
@@ -1117,6 +1414,7 @@ def run_benchmark(
     report: dict[str, object] = {
         "id": spec.id,
         "title": spec.title,
+        "mode": mode,
         "status": "failed",
         "error": None,
         "topology": args.topology,
@@ -1132,7 +1430,7 @@ def run_benchmark(
         "comparison": None,
     }
     fixture = Fixture(args.topology, target, spec.fixture_ports)
-    drop_filter = OutputDropFilter("1-65535") if spec.filtered else None
+    drop_filter: IngressDropFilter | None = None
 
     def execute(tool: str) -> RunResult:
         cmd = commands[tool]
@@ -1145,7 +1443,9 @@ def run_benchmark(
 
     try:
         fixture.start()
-        if drop_filter is not None:
+        if spec.filtered:
+            ns_pid = fixture.child_pid if args.topology != "loopback" else None
+            drop_filter = IngressDropFilter("1-65535", ns_pid)
             drop_filter.start()
         for warm_index in range(args.warmup):
             order = ("bloodscan", "baseline") if warm_index % 2 == 0 else ("baseline", "bloodscan")
@@ -1154,6 +1454,7 @@ def run_benchmark(
                 append_run_entry(
                     runs_handle,
                     spec=spec,
+                    mode=mode,
                     topology=args.topology,
                     target=target,
                     tool=tool,
@@ -1174,6 +1475,7 @@ def run_benchmark(
             append_run_entry(
                 runs_handle,
                 spec=spec,
+                mode=mode,
                 topology=args.topology,
                 target=target,
                 tool=tool,
@@ -1247,14 +1549,17 @@ def markdown_summary(
     env: dict[str, object],
     reports: list[dict[str, object]],
     failed: bool,
-    skipped: list[BenchSpec],
+    skipped: list[tuple[BenchSpec, str]],
 ) -> str:
     lines: list[str] = []
     lines.append("# BloodScan benchmark summary")
     lines.append("")
     lines.append(f"- Timestamp (UTC): `{env.get('timestamp_utc')}`")
     lines.append(f"- Host: `{env.get('hostname')}` ({env.get('platform')})")
-    lines.append(f"- Topology: `{env.get('topology')}` · target `{env.get('target')}`")
+    lines.append(
+        f"- Topology: `{env.get('topology')}` · target `{env.get('target')}` · "
+        f"requested mode `{env.get('mode')}`"
+    )
     baseline = env.get("baseline", {})
     bloodscan = env.get("bloodscan", {})
     assert isinstance(baseline, dict) and isinstance(bloodscan, dict)
@@ -1275,10 +1580,12 @@ def markdown_summary(
     lines.append("")
     for report in reports:
         spec_id = report.get("id")
-        lines.append(f"## {spec_id} — {report.get('title')}")
+        report_mode = report.get("mode", "connect")
+        lines.append(f"## {spec_id} [{report_mode}] — {report.get('title')}")
         lines.append("")
         status = report.get("status")
         lines.append(f"- Status: `{status}`")
+        lines.append(f"- Engine: `{report_mode}` (like-for-like connect-vs-connect / syn-vs-syn)")
         if report.get("error"):
             lines.append(f"- Error: `{report.get('error')}`")
         lines.append(f"- Topology: `{report.get('topology')}` · target `{report.get('target')}`")
@@ -1342,8 +1649,10 @@ def markdown_summary(
     if skipped:
         lines.append("## Skipped benchmarks")
         lines.append("")
-        for spec in skipped:
-            lines.append(f"- `{spec.id}` ({spec.title}): not run after an earlier failure")
+        for spec, skipped_mode in skipped:
+            lines.append(
+                f"- `{spec.id}` [{skipped_mode}] ({spec.title}): not run after an earlier failure"
+            )
         lines.append("")
     lines.append("## Artifacts")
     lines.append("")
@@ -1356,8 +1665,8 @@ def markdown_summary(
 
 def main(argv: Sequence[str]) -> int:
     args = parse_args(argv)
-    if args.veth_child:
-        return veth_child_main(args)
+    if args.veth_child or args.tun_child:
+        return netns_child_main(args)
 
     raw_bloodscan = os.environ.get("BLOODSCAN_BIN")
     raw_baseline = os.environ.get("BASELINE_BIN")
@@ -1401,8 +1710,20 @@ def main(argv: Sequence[str]) -> int:
     if args.warmup < 0:
         print("harness: --warmup must be >= 0", file=sys.stderr)
         return 2
+    modes = list(MODES) if args.mode == "both" else [args.mode]
+    if "syn" in modes and not has_cap_net_raw():
+        print(
+            "harness: --mode syn requires CAP_NET_RAW "
+            "(run inside `unshare --user --map-root-user --net`)",
+            file=sys.stderr,
+        )
+        return 2
     target = args.target or (
-        VETH_TARGET_DEFAULT if args.topology == "veth" else "127.0.0.1"
+        VETH_TARGET_DEFAULT
+        if args.topology == "veth"
+        else TUN_TARGET_DEFAULT
+        if args.topology == "tun"
+        else "127.0.0.1"
     )
 
     results_dir = (
@@ -1428,21 +1749,25 @@ def main(argv: Sequence[str]) -> int:
         json.dumps(env, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
 
+    work_items: list[tuple[BenchSpec, str]] = [
+        (spec, mode) for spec in benches for mode in modes
+    ]
     reports: list[dict[str, object]] = []
     failed = False
-    skipped: list[BenchSpec] = []
+    skipped: list[tuple[BenchSpec, str]] = []
     runs_path = results_dir / "runs.jsonl"
     try:
         with open(runs_path, "w", encoding="utf-8") as runs_handle:
-            for index, spec in enumerate(benches):
+            for index, (spec, mode) in enumerate(work_items):
                 print(
-                    f"harness: running {spec.id} ({args.topology}, target {target}, "
+                    f"harness: running {spec.id} [{mode}] ({args.topology}, target {target}, "
                     f"runs/tool={args.runs if args.runs is not None else spec.default_runs})",
                     file=sys.stderr,
                 )
                 report = run_benchmark(
                     spec,
                     args,
+                    mode=mode,
                     target=target,
                     bloodscan_bin=bloodscan_bin,
                     baseline_bin=baseline_bin,
@@ -1453,9 +1778,9 @@ def main(argv: Sequence[str]) -> int:
                 reports.append(report)
                 if report["status"] != "passed":
                     failed = True
-                    skipped = benches[index + 1 :]
+                    skipped = work_items[index + 1 :]
                     print(
-                        f"harness: {spec.id} FAILED: {report['error']}",
+                        f"harness: {spec.id} [{mode}] FAILED: {report['error']}",
                         file=sys.stderr,
                     )
                     break
