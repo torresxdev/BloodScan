@@ -16,6 +16,50 @@ Documentation lives in [docs/](docs/README.md):
 [AI integration plan](docs/ai-integration-plan.md), and
 [future ideas](docs/future-ideas.md).
 
+## Demo
+
+```text
+$ ./bloodscan 10.10.11.5 -p 22,80,443,3306
+ ▄▄▄▄     ██▓      ▒█████    ▒█████   ▓█████▄    ██████   ▄████▄    ▄▄▄        ███▄    █
+▓█████▄  ▓██▒     ▒██▒  ██▒ ▒██▒  ██▒ ▒██▀ ██▌ ▒██    ▒  ▒██▀ ▀█   ▒████▄      ██ ▀█   █
+▒██▒ ▄██ ▒██░     ▒██░  ██▒ ▒██░  ██▒ ░██   █▌ ░ ▓██▄    ▒▓█    ▄  ▒██  ▀█▄   ▓██  ▀█ ██▒
+▒██░█▀   ▒██░     ▒██   ██░ ▒██   ██░ ░▓█▄   ▌   ▒   ██▒ ▒▓▓▄ ▄██▒ ░██▄▄▄▄██  ▓██▒  ▐▌██▒
+░▓█  ▀█▓ ░██████▒ ░ ████▓▒░ ░ ████▓▒░ ░▒████▓  ▒██████▒▒ ▒ ▓███▀ ░  ▓█   ▓██▒ ▒██░   ▓██░
+░▒▓███▀▒ ░ ▒░▓  ░ ░ ▒░▒░▒░  ░ ▒░▒░▒░   ▒▒▓  ▒  ▒ ▒▓▒ ▒ ░ ░ ░▒ ▒  ░  ▒▒   ▓▒█░ ░ ▒░   ▒ ▒
+▒░▒   ░  ░ ░ ▒  ░   ░ ▒ ▒░    ░ ▒ ▒░   ░ ▒  ▒  ░ ░▒  ░ ░   ░  ▒      ▒   ▒▒ ░ ░ ░░   ░ ▒░
+ ░    ░    ░ ░    ░ ░ ░ ▒   ░ ░ ░ ▒    ░ ░  ░  ░  ░  ░   ░           ░   ▒       ░   ░ ░
+ ░           ░  ░     ░ ░       ░ ░      ░           ░   ░ ░             ░  ░          ░
+      ░                                ░                 ░
+Open 10.10.11.5:22
+Open 10.10.11.5:80
+Open 10.10.11.5:443
+# 10.10.11.5: 3 open, 1 closed, 0 filtered, 0 unknown (0.42 s, connect)
+
+Starting Nmap 7.94 ( https://nmap.org ) at 2026-12-31 15:30 UTC
+Nmap scan report for 10.10.11.5
+Host is up (0.012s latency).
+
+PORT    STATE  SERVICE
+22/tcp  open   ssh
+80/tcp  open   http
+443/tcp open   https
+
+Nmap done: 1 IP address (1 host up) scanned in 0.52 seconds
+```
+
+Human mode prints the banner to stderr, streams `Open` lines and per-host
+counts to stdout, then hands open ports to Nmap (`--json`, `--ndjson`,
+`--quiet`, and `--no-nmap` skip the handoff). Add `--mode syn` on Linux with
+`CAP_NET_RAW` for stateless raw L3 SYN discovery; `--mode auto` selects it when
+available and otherwise falls back to connect.
+
+Structured mode skips the banner and Nmap and emits a single JSON document (or
+streams NDJSON with `--ndjson`):
+
+```sh
+./bloodscan 10.10.11.5 -p 22,80,443 --json --no-progress
+```
+
 ## Requirements
 
 - Blood 0.0.26 (pinned in `package.blood`)
