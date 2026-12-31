@@ -85,9 +85,9 @@ jobs:
           blood check
           blood test
           blood lint
-          blood build bloodscan.main -o bloodscan
-          file ./bloodscan
-          ls -lh ./bloodscan
+          scripts/build-release.sh dist/bloodscan
+          file ./dist/bloodscan
+          ls -lh ./dist/bloodscan
 
       - name: Package tarball
         env:
@@ -96,7 +96,7 @@ jobs:
         run: |
           pkg="bloodscan-${TAG}-${PLATFORM}"
           mkdir -p "dist/${pkg}"
-          cp bloodscan README.md LICENSE "dist/${pkg}/"
+          cp dist/bloodscan README.md LICENSE "dist/${pkg}/"
           chmod +x "dist/${pkg}/bloodscan"
           tar -C dist -czf "dist/${pkg}.tar.gz" "${pkg}"
           rm -rf "dist/${pkg}"
