@@ -449,7 +449,6 @@ priv fn run_app_with_signal_fd(args: Vec<str>, override_signal_fd: Option<i32>) 
 
     let all_ipv4 = all_targets_ipv4(scan_targets)
     let use_syn = false
-    let fallback_warning: Option<bloodscan.output.DiagnosticEntry> = .None
     match cfg.mode {
         .Connect => (),
         .Syn => {
@@ -462,17 +461,6 @@ priv fn run_app_with_signal_fd(args: Vec<str>, override_signal_fd: Option<i32>) 
         .Auto => {
             if all_ipv4 && probe_raw_available() {
                 use_syn = true
-            } else {
-                let message = if all_ipv4 {
-                    "CAP_NET_RAW unavailable; falling back to connect engine"
-                } else {
-                    "syn mode requires IPv4 targets; falling back to connect engine"
-                }
-                fallback_warning = .Some(bloodscan.output.DiagnosticEntry {
-                    code: "syn_fallback_connect",
-                    message: message,
-                    target: .None,
-                })
             }
         },
     }
@@ -502,10 +490,6 @@ priv fn run_app_with_signal_fd(args: Vec<str>, override_signal_fd: Option<i32>) 
             message: tw.message.clone(),
             target: .Some(tw.token.clone()),
         })
-    }
-    match fallback_warning {
-        .Some(fw) => warnings.push(fw),
-        .None => (),
     }
     if was_capped {
         let message = if use_syn {

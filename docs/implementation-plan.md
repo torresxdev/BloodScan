@@ -288,7 +288,7 @@ Tasks:
    `nf_conntrack_count`/`nf_conntrack_max` and emit `conntrack_pressure` when
    the scan would exceed ~80 % of headroom.
 5. **Mode selection**: `--mode syn` without capability → exit 1;
-   `--mode auto` falls back to connect with `syn_fallback_connect`.
+   `--mode auto` falls back to connect silently (no warning).
 6. **Tests**: golden packets, checksum and cookie vectors, fuzz corpus
    (truncated/malformed/duplicate/out-of-order/forged-cookie packets), rootless
    netns veth + TUN + loopback fixtures, multi-host test.
@@ -391,17 +391,17 @@ never interleave. Cleared on completion.
 
 - Embedded as `const` strings in `ui/banner.blood` (Blood 0.0.26 has no
   `@embed`), with a test asserting byte parity with `assets/`.
-- Shown only if `std.sys.Stdio.is_tty(2)`, not `TERM=dumb`, and none of
-  `--json`, `--ndjson`, `--quiet`, `--no-banner`. `--banner` forces the banner
-  for non-TTY/`TERM=dumb` sessions but is still suppressed by `--quiet`,
-  `--no-banner`, and structured output modes.
+- Shown by default in human mode, even on a single-IP scan, without a TTY, or
+  with `TERM=dumb`; suppressed by `--json`, `--ndjson`, `--quiet`, and
+  `--no-banner`. `--banner` is accepted for explicitness. Non-TTY output and
+  `TERM=dumb` render mono (no ANSI escapes).
 - Width: open `/dev/tty` with `std.sys.Fs.open` → `std.sys.Tty.winsize(fd)`
   (takes a `std.os.Fd`, not an `i32`) → close; fall back to `COLUMNS`. Width
-  < 89 or unknown → one compact header line instead of the art.
+  < 89 → one compact header line; unknown width → full art.
 - Color: `--mono`/`NO_COLOR` → mono; `COLORTERM=truecolor|24bit` → truecolor;
   color-capable `TERM` → 16-color; else mono.
-- Tests: widths 79/80/89, all variants, `NO_COLOR`, `TERM=dumb`, non-TTY
-  silence, stdout cleanliness.
+- Tests: widths 79/80/89, all variants, `NO_COLOR`, `TERM=dumb`/empty/unset
+  mono fallback, non-TTY mono visibility, stdout cleanliness.
 
 ## 12. Immediate Next Steps
 

@@ -979,6 +979,36 @@ dumb_text = out_dumb.decode("utf-8", errors="replace").replace("\r\n", "\n")
 for port in (19101, 19105, 19113):
     assert f"Open 127.0.0.1:{port}" in dumb_text, dumb_text
 assert "# 127.0.0.1: 3 open, 17 closed, 0 filtered, 0 unknown" in dumb_text, dumb_text
+
+# 3. Human scan shows the banner even when stderr is not a TTY / TERM=dumb,
+# and default auto->connect fallback emits no warning.
+banner_env = dict(os.environ)
+banner_env.pop("NO_COLOR", None)
+banner_env.pop("COLORTERM", None)
+banner_env["TERM"] = "dumb"
+banner_env["COLUMNS"] = "100"
+banner = subprocess.run(
+    [
+        bin_path,
+        "127.0.0.1",
+        "-p",
+        port_range,
+        "--timeout",
+        "150",
+        "--no-progress",
+        "--no-nmap",
+    ],
+    capture_output=True,
+    text=True,
+    env=banner_env,
+    check=False,
+)
+assert banner.returncode == 0, banner.stderr
+assert banner.stderr.startswith(" ▄▄▄▄"), f"missing mono banner: {banner.stderr!r}"
+assert "\x1b" not in banner.stderr, f"non-TTY banner emitted ANSI: {banner.stderr!r}"
+assert "warning" not in banner.stderr, f"unexpected auto fallback warning: {banner.stderr!r}"
+for port in (19101, 19105, 19113):
+    assert f"Open 127.0.0.1:{port}" in banner.stdout, banner.stdout
 PY
 
   stop_fixtures

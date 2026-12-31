@@ -94,8 +94,8 @@ banner (before commit/release):
 | `tests/netns.sh veth-smoke --require-veth ./bloodscan` | **PASS** — T1 veth connect + SYN (3 open, 17 closed) |
 | `tests/netns.sh tun-smoke --require-tun ./bloodscan` | **PASS** — T1-tun `ARPHRD_NONE` connect + SYN (3 open, 17 closed) |
 | **B9 loopback SYN all-filtered 65,535 ports (defaults)** | **1.806 s wall / `duration_ms=1804`**, counts `filtered=65535`, `engine=syn`, concurrency 65,536, rate 100,000 pps — **meets ≤3 s loopback target** (physical LAN/veth benchmark pending) |
-| Non-capable `--mode syn` | exit 1, `cap_net_raw_required`; `--mode auto` falls back to connect with `syn_fallback_connect` warning |
-| Banner | embedded consts byte-equal to `assets/`; TTY/width/color/NO_COLOR/TERM=dumb/`--banner` rules covered by unit + PTY tests; structured modes stdout clean |
+| Non-capable `--mode syn` | exit 1, `cap_net_raw_required`; `--mode auto` falls back to connect silently |
+| Banner | embedded consts byte-equal to `assets/`; human mode shows banner even on single-IP/non-TTY/`TERM=dumb` scans (mono without ANSI off-TTY); structured modes stdout clean |
 
 ## Stage 0.5 — Feasibility Spike (2026-12-30) — Verdict: GO
 

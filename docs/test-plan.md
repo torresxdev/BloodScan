@@ -105,7 +105,7 @@ sudo via `std.sim.NetEnv` and rootless `unshare --user --map-root-user --net`.
    - Bad/conflicting flags (exit 2), `--mode syn` with IPv6 targets
      (exit 2, `unsupported_mode`), missing `CAP_NET_RAW` with `--mode syn`
      (exit 1, `cap_net_raw_required`), `--mode auto` fallback
-     (`syn_fallback_connect`, exit 0).
+     (exit 0, silent engine switch).
    - Capability drop verified via `/proc/self/status` (`CapEff` zeroed after
      raw socket open, before DNS/Nmap).
    - `SIGINT` (exit 130) and `SIGTERM` (exit 143) emit partial results with
@@ -122,8 +122,8 @@ sudo via `std.sim.NetEnv` and rootless `unshare --user --map-root-user --net`.
      lines, suppressed on non-TTY / `--quiet` / `--no-progress` / `--json` /
      `--ndjson`.
    - Banner goldens: embedded const parity with `assets/banner*`, widths
-     79/80/89, truecolor/16-color/mono, `NO_COLOR`, `TERM=dumb`, non-TTY
-     silence, stdout cleanliness.
+     79/80/89, truecolor/16-color/mono, `NO_COLOR`, `TERM=dumb`/empty/unset
+     mono fallback, non-TTY mono visibility, stdout cleanliness.
    - Fake-nmap stub (`fake_nmap.sh`) asserting exact argv via `std.sys.command`
      + `std.sys.arg`, `-6` on IPv6, compressed port ranges, `--` passthrough,
      `--nmap-path`, zero-open skip, missing-nmap warning (exit 0), non-zero

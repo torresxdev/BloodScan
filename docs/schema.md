@@ -228,8 +228,8 @@ options). On interrupt the stream still ends with `scan_end` (`complete: false`,
 
 Additive-only registry:
 
-- **Warnings**: `concurrency_capped`, `backpressure`, `syn_fallback_connect`,
-  `conntrack_pressure`, `nmap_missing`, `zero_open_ports`, `target_excluded`.
+- **Warnings**: `concurrency_capped`, `backpressure`, `conntrack_pressure`,
+  `nmap_missing`, `zero_open_ports`, `target_excluded`.
 - **Errors**: `invalid_option`, `invalid_target`, `invalid_port`,
   `unsupported_mode`, `target_cap_exceeded`, `resolve_failed`,
   `cap_net_raw_required`, `output_write_failed`, `backpressure_abort`,

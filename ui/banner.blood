@@ -53,14 +53,6 @@ pub const BANNER_RED_TRUECOLOR: str = r#"[38;2;255;40;48m ▄▄▄▄     █�
 [38;2;128;18;28m      ░                                ░                 ░[0m
 "#
 
-/// True when TERM is unset, empty, or `dumb` (no usable terminal features).
-pub fn term_is_dumb(term: Option<str>) -> bool {
-    match term {
-        .None => true,
-        .Some(value) => value.is_empty() || std.text.eq_ignore_ascii_case(value, "dumb"),
-    }
-}
-
 /// Selects the banner colour variant: `--mono`/NO_COLOR -> mono,
 /// COLORTERM=truecolor|24bit -> truecolor, color-capable TERM -> 16-colour,
 /// otherwise mono.
@@ -96,23 +88,17 @@ priv fn select_color(
 }
 
 /// Whether the banner should be shown on stderr (independent of width/colour).
-/// Auto requires stderr to be a TTY with a usable TERM; Always (--banner)
-/// overrides those two checks but is still suppressed by --quiet, structured
-/// output modes, and --no-banner (Never).
-priv fn should_show(
-    pref: bloodscan.BannerPref,
-    is_tty: bool,
-    quiet: bool,
-    human: bool,
-    term: Option<str>,
-) -> bool {
+/// Shown in human mode by default even without a TTY or under TERM=dumb
+/// (rendered mono when not a colour-capable TTY); suppressed by --quiet,
+/// structured output modes, and --no-banner (Never).
+priv fn should_show(pref: bloodscan.BannerPref, quiet: bool, human: bool) -> bool {
     if quiet || !human {
         return false
     }
     match pref {
         .Never => false,
         .Always => true,
-        .Auto => is_tty && !term_is_dumb(term),
+        .Auto => true,
     }
 }
 
@@ -149,8 +135,8 @@ priv fn compact_line(color: BannerColor) -> str {
 }
 
 /// Pure banner renderer: returns the exact bytes to write to stderr, or None
-/// when the banner is suppressed by flags/mode/visibility. Width below 89 or
-/// unknown renders the single compact header line.
+/// when suppressed by flags/mode. Width below 89 renders the single compact
+/// header line; unknown width renders the full art. Non-TTY output is mono.
 priv fn render_banner(
     pref: bloodscan.BannerPref,
     is_tty: bool,
@@ -162,17 +148,21 @@ priv fn render_banner(
     colorterm: Option<str>,
     width: Option<u64>,
 ) -> Option<str> {
-    if !should_show(pref, is_tty, quiet, human, term) {
+    if !should_show(pref, quiet, human) {
         return .None
     }
-    let color = select_color(mono, no_color, colorterm, term)
+    let color = if is_tty {
+        select_color(mono, no_color, colorterm, term)
+    } else {
+        BannerColor.Mono
+    }
     match width {
-        .Some(cols) if cols >= MIN_ART_WIDTH => .Some(match color {
+        .Some(cols) if cols < MIN_ART_WIDTH => .Some(compact_line(color)),
+        _ => .Some(match color {
             .Mono => BANNER_MONO.clone(),
             .Color16 => BANNER_RED_16.clone(),
             .Truecolor => BANNER_RED_TRUECOLOR.clone(),
         }),
-        _ => .Some(compact_line(color)),
     }
 }
 
@@ -219,9 +209,6 @@ pub fn maybe_emit(
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Tty, std.sys.Stdio } {
     let is_tty = std.sys.Stdio.is_tty(2)
     let term_opt = std.sys.Env.var("TERM")
-    if !should_show(opts.pref, is_tty, opts.quiet, opts.human, term_opt) {
-        return
-    }
     let no_color = std.sys.Env.var("NO_COLOR") is .Some(_)
     let colorterm_opt = std.sys.Env.var("COLORTERM")
     let width = detect_width()
@@ -356,14 +343,14 @@ test "banner width selects art at 89 and compact below or unknown" {
         true,
         false,
         true,
-        true,
+        false,
         false,
         .Some("xterm-256color"),
         .None,
         .None,
     )
     match unknown {
-        .Some(text) => assert text == "bloodscan: fast TCP port scanner\n",
+        .Some(text) => assert text == BANNER_RED_16,
         .None => assert false,
     }
 }
@@ -446,9 +433,10 @@ test "banner variants honor mono no_color truecolor and TERM" {
     }
 }
 
-test "banner visibility gates tty term quiet structured and flags" {
+test "banner visibility gates quiet structured and flags" {
     let dummy: Option<u64> = .Some(89)
-    assert render_banner(
+    // Non-TTY still shows the banner, rendered mono without ANSI escapes.
+    let non_tty = render_banner(
         .Auto,
         false,
         false,
@@ -456,10 +444,15 @@ test "banner visibility gates tty term quiet structured and flags" {
         false,
         false,
         .Some("xterm-256color"),
-        .None,
+        .Some("truecolor"),
         dummy,
-    ).is_none()
-    assert render_banner(
+    )
+    match non_tty {
+        .Some(text) => assert text == BANNER_MONO,
+        .None => assert false,
+    }
+    // TERM=dumb/empty/unset falls back to mono but still shows the banner.
+    let dumb = render_banner(
         .Auto,
         true,
         false,
@@ -469,8 +462,12 @@ test "banner visibility gates tty term quiet structured and flags" {
         .Some("dumb"),
         .None,
         dummy,
-    ).is_none()
-    assert render_banner(
+    )
+    match dumb {
+        .Some(text) => assert text == BANNER_MONO,
+        .None => assert false,
+    }
+    let empty_term = render_banner(
         .Auto,
         true,
         false,
@@ -480,8 +477,12 @@ test "banner visibility gates tty term quiet structured and flags" {
         .Some(""),
         .None,
         dummy,
-    ).is_none()
-    assert render_banner(
+    )
+    match empty_term {
+        .Some(text) => assert text == BANNER_MONO,
+        .None => assert false,
+    }
+    let unset_term = render_banner(
         .Auto,
         true,
         false,
@@ -491,7 +492,11 @@ test "banner visibility gates tty term quiet structured and flags" {
         .None,
         .None,
         dummy,
-    ).is_none()
+    )
+    match unset_term {
+        .Some(text) => assert text == BANNER_MONO,
+        .None => assert false,
+    }
     assert render_banner(
         .Auto,
         true,
@@ -536,7 +541,6 @@ test "banner visibility gates tty term quiet structured and flags" {
         .None,
         dummy,
     ).is_none()
-    // --banner forces the banner even without a TTY or with TERM=dumb.
     let forced = render_banner(
         .Always,
         false,
@@ -567,7 +571,7 @@ test "maybe_emit writes banner to stderr only and stays off stdout" {
             std.sys.Stdio.Capture.clear_stderr()
             std.sys.Env.Test.set("TERM", "dumb")
             maybe_emit(BannerOptions { pref: .Auto, quiet: false, human: true, mono: false })
-            assert std.sys.Stdio.Capture.stderr_text()? == ""
+            assert std.sys.Stdio.Capture.stderr_text()? == BANNER_MONO
 
             std.sys.Stdio.Capture.clear_stderr()
             std.sys.Env.Test.set("TERM", "xterm-256color")
@@ -580,6 +584,13 @@ test "maybe_emit writes banner to stderr only and stays off stdout" {
             maybe_emit(BannerOptions { pref: .Auto, quiet: false, human: true, mono: false })
             assert std.sys.Stdio.Capture.stderr_text()? == BANNER_MONO
             assert std.sys.Stdio.Capture.stdout_text()? == ""
+
+            std.sys.Stdio.Capture.clear_stderr()
+            std.sys.Env.Test.unset("NO_COLOR")
+            std.sys.Env.Test.set("TERM", "xterm-256color")
+            std.sys.Stdio.Capture.set_tty(false)
+            maybe_emit(BannerOptions { pref: .Auto, quiet: false, human: true, mono: false })
+            assert std.sys.Stdio.Capture.stderr_text()? == BANNER_MONO
         }
     }
 }
