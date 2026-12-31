@@ -121,19 +121,15 @@ priv fn read_ephemeral_bounds() -> (u64, u64) needs { std.sys.Fs } {
     parse_ephemeral_bounds_text(text)
 }
 
-priv fn collect_busy_ports() -> Vec<u16> needs { std.sys.Fs } {
-    let busy = Vec.new<u16>()
-    let tcp = std.sys.Fs.read_text("/proc/net/tcp") ?? ""
-    let tcp_ports = parse_listening_ports(tcp)
-    for port in tcp_ports {
-        busy.push(port)
+priv fn collect_busy_ports(mut out: [u16]) -> u64 needs { bloodscan.net.RawSockSys } {
+    let count = bloodscan.net.collect_listen_ports(mut out) catch {
+        std.os.Errno { .. } => 0u64,
     }
-    let tcp6 = std.sys.Fs.read_text("/proc/net/tcp6") ?? ""
-    let tcp6_ports = parse_listening_ports(tcp6)
-    for port in tcp6_ports {
-        busy.push(port)
+    if count > out.len() {
+        out.len()
+    } else {
+        count
     }
-    busy
 }
 
 priv fn port_block_free(base: u64, tries: u64, busy: [u16]) -> bool {
@@ -264,10 +260,14 @@ priv fn classify_tcp_reply(
     if probe_attempt_for_source_port(base, tries, reply.dst_port) is .None {
         return .Ignore
     }
-    let is_rst = (reply.flags & bloodscan.net.TCP_FLAG_RST) != 0u8
-    let is_syn_ack = (reply.flags & bloodscan.net.TCP_FLAG_SYN) != 0u8
-        && (reply.flags & bloodscan.net.TCP_FLAG_ACK) != 0u8
-        && !is_rst
+    let has_syn = (reply.flags & bloodscan.net.TCP_FLAG_SYN) != 0u8
+    let has_ack = (reply.flags & bloodscan.net.TCP_FLAG_ACK) != 0u8
+    let has_rst = (reply.flags & bloodscan.net.TCP_FLAG_RST) != 0u8
+    let has_fin = (reply.flags & bloodscan.net.TCP_FLAG_FIN) != 0u8
+    // RST(+ACK) and SYN+ACK are the only valid replies; reject hybrid or
+    // FIN-carrying flag combinations that some middleboxes/proxies emit.
+    let is_rst = has_rst && !has_syn && !has_fin
+    let is_syn_ack = has_syn && has_ack && !has_rst && !has_fin
     if !is_rst && !is_syn_ack {
         return .Ignore
     }
@@ -290,6 +290,16 @@ priv fn classify_tcp_reply(
 
 /// Validates an ICMP destination-unreachable quote against the stateless
 /// cookie and the quoted probe tuple.
+priv fn is_supported_icmp_code(code: u8) -> bool {
+    code == 0u8
+        || code == 1u8
+        || code == 2u8
+        || code == 3u8
+        || code == 9u8
+        || code == 10u8
+        || code == 13u8
+}
+
 priv fn classify_icmp_reply(
     sip_key: std.crypto.SipKey,
     local_ip: std.sys.Ipv4Addr,
@@ -298,6 +308,9 @@ priv fn classify_icmp_reply(
     tries: u8,
     info: bloodscan.net.IcmpUnreachable,
 ) -> SynReplyDecision {
+    if !is_supported_icmp_code(info.code) {
+        return .Ignore
+    }
     if info.inner_src_ip != local_ip || info.inner_dst_ip != target_ip {
         return .Ignore
     }
@@ -483,8 +496,15 @@ pub fn run_syn(
         },
     }
     let (eph_lo, eph_hi) = read_ephemeral_bounds()
-    let busy_ports = collect_busy_ports()
-    let base = match choose_port_block_base(tries, eph_lo, eph_hi, busy_ports.view_of(), random_bits) {
+    let busy_ports: [u16; 1024] = [0u16; 1024]
+    let busy_count = collect_busy_ports(mut busy_ports)
+    let base = match choose_port_block_base(
+        tries,
+        eph_lo,
+        eph_hi,
+        busy_ports[0..busy_count],
+        random_bits,
+    ) {
         .Some(b) => b,
         .None => fail ConnectError {
             code: "io_error",
@@ -641,6 +661,8 @@ pub fn run_syn(
     let host_done = Vec.filled(host_count, false)
     let active: Map<u64, u64> = Map.with_capacity<u64, u64>(configured_cap)
     let recv_buf: [u8; 2048] = [0u8; 2048]
+    // Reused 52-byte IPv4+TCP SYN scratch buffer: no per-probe allocation.
+    let syn_packet: [u8; 52] = [0u8; 52]
 
     if port_count == 0u64 {
         let h: u64 = 0
@@ -718,14 +740,15 @@ pub fn run_syn(
                 local_port,
                 probe.port,
             )
-            let packet = bloodscan.net.build_syn(
+            let _ = bloodscan.net.build_syn_into(
+                mut syn_packet,
                 local_ip,
                 target_ip,
                 local_port,
                 probe.port,
                 seq,
             )
-            let send_res = try bloodscan.net.send(tx_fd, packet.view_of(), target_ip.bits())
+            let send_res = try bloodscan.net.send(tx_fd, syn_packet, target_ip.bits())
             match send_res {
                 .Ok(_) => {
                     match pool.acquire() {
@@ -1132,6 +1155,39 @@ test "parse listening ports extracts ipv4 and ipv6 LISTEN sockets" {
 
     let none = parse_listening_ports("")
     assert none.len() == 0u64
+
+    let malformed = "header\nbad line\n   0: 0100007F:ZZZZ 00000000:0000 0A 00000000:00000000\n   1: 0100007F 00000000:0000 0A 00000000:00000000\n   2: 0100007F:0050 00000000:0000 01 00000000:00000000\n"
+    assert parse_listening_ports(malformed).len() == 0u64
+}
+
+test "collect busy ports extracts listeners and respects bounded buffer" {
+    provide { std.sys.Host, bloodscan.net.RawSockSys } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let empty: [u16; 0] = []
+        assert collect_busy_ports(mut empty) == 0u64
+
+        let full: [u16; 1024] = [0u16; 1024]
+        let count = collect_busy_ports(mut full)
+        assert count >= 1u64
+        let found = false
+        let i: u64 = 0
+        while i < count {
+            if full[i] == port {
+                found = true
+            }
+            i += 1
+        }
+        assert found
+
+        let one: [u16; 1] = [0u16; 1]
+        assert collect_busy_ports(mut one) == 1u64
+    }
 }
 
 test "parse ephemeral bounds falls back on malformed proc text" {
@@ -1374,4 +1430,194 @@ test "classify send errno maps retry backpressure filtered and fatal" {
     assert classify_send_errno(std.os.ENETUNREACH) == SynSendAction.Filtered
     assert classify_send_errno(std.os.EHOSTUNREACH) == SynSendAction.Filtered
     assert classify_send_errno(std.os.EINVAL) == SynSendAction.Fatal
+}
+
+priv fn syn_test_tcp_reply(
+    src_ip: std.sys.Ipv4Addr,
+    dst_ip: std.sys.Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    ack: u32,
+    flags: u8,
+) -> bloodscan.net.ParsedTcpReply {
+    bloodscan.net.ParsedTcpReply {
+        src_ip: src_ip,
+        dst_ip: dst_ip,
+        src_port: src_port,
+        dst_port: dst_port,
+        seq: 1000u32,
+        ack: ack,
+        flags: flags,
+        payload_offset: 40u64,
+    }
+}
+
+test "classify tcp reply rejects weird flags for every flag byte" {
+    let key = syn_test_key()
+    let local = syn_test_ip(10, 0, 0, 1)
+    let target = syn_test_ip(10, 0, 0, 2)
+    let base: u16 = 65528u16
+    let tries: u8 = 8u8
+    let local_port = bloodscan.net.src_port_for(base, 7u8)
+    assert local_port == 65535u16
+    let cookie = bloodscan.net.issue_cookie(key, local, target, local_port, 443u16)
+    let ack = syn_test_plus_one(cookie)
+
+    let raw: u64 = 0
+    while raw < 256 {
+        let flags = raw.to_u8()
+        let has_syn = (flags & bloodscan.net.TCP_FLAG_SYN) != 0u8
+        let has_ack = (flags & bloodscan.net.TCP_FLAG_ACK) != 0u8
+        let has_rst = (flags & bloodscan.net.TCP_FLAG_RST) != 0u8
+        let has_fin = (flags & bloodscan.net.TCP_FLAG_FIN) != 0u8
+        let expect_open = has_syn && has_ack && !has_rst && !has_fin
+        let expect_rst = has_rst && !has_syn && !has_fin
+        let reply = syn_test_tcp_reply(target, local, 443u16, local_port, ack, flags)
+        let decision = classify_tcp_reply(key, local, target, base, tries, reply)
+        if expect_open {
+            assert decision == SynReplyDecision.Open
+        } else if expect_rst {
+            assert decision == SynReplyDecision.Closed
+        } else {
+            assert decision == SynReplyDecision.Ignore
+        }
+
+        let forged = syn_test_tcp_reply(target, local, 443u16, local_port, cookie, flags)
+        assert classify_tcp_reply(key, local, target, base, tries, forged)
+            == SynReplyDecision.Ignore
+
+        let out_of_block = syn_test_tcp_reply(target, local, 443u16, 65527u16, ack, flags)
+        assert classify_tcp_reply(key, local, target, base, tries, out_of_block)
+            == SynReplyDecision.Ignore
+
+        raw += 1
+    }
+}
+
+test "classify tcp reply isolates cookies between scanned hosts" {
+    let key = syn_test_key()
+    let local = syn_test_ip(10, 0, 0, 1)
+    let target_a = syn_test_ip(10, 0, 0, 2)
+    let target_b = syn_test_ip(10, 0, 0, 3)
+    let base: u16 = 61000u16
+    let tries: u8 = 4u8
+    let port = bloodscan.net.src_port_for(base, 0u8)
+    let cookie_a = bloodscan.net.issue_cookie(key, local, target_a, port, 443u16)
+    let cookie_b = bloodscan.net.issue_cookie(key, local, target_b, port, 443u16)
+    assert cookie_a != cookie_b
+
+    let ack_a = syn_test_plus_one(cookie_a)
+    let ack_b = syn_test_plus_one(cookie_b)
+    let flags = bloodscan.net.TCP_FLAG_SYN | bloodscan.net.TCP_FLAG_ACK
+    let from_a = syn_test_tcp_reply(target_a, local, 443u16, port, ack_a, flags)
+    let from_b = syn_test_tcp_reply(target_b, local, 443u16, port, ack_b, flags)
+    let replay_a_to_b = syn_test_tcp_reply(target_b, local, 443u16, port, ack_a, flags)
+    let replay_b_to_a = syn_test_tcp_reply(target_a, local, 443u16, port, ack_b, flags)
+    assert classify_tcp_reply(key, local, target_a, base, tries, from_a)
+        == SynReplyDecision.Open
+    assert classify_tcp_reply(key, local, target_b, base, tries, from_b)
+        == SynReplyDecision.Open
+    assert classify_tcp_reply(key, local, target_b, base, tries, replay_a_to_b)
+        == SynReplyDecision.Ignore
+    assert classify_tcp_reply(key, local, target_a, base, tries, replay_b_to_a)
+        == SynReplyDecision.Ignore
+}
+
+test "source port block ceiling holds for every tries value up to eight" {
+    let t: u64 = 1
+    while t <= 8 {
+        let tries = t.to_u8()
+        let base = (65536u64 - t).to_u16()
+        let attempt = (t - 1u64).to_u8()
+        assert bloodscan.net.src_port_for(base, attempt) == 65535u16
+        assert probe_attempt_for_source_port(base, tries, 65535u16) == .Some(attempt)
+        assert probe_attempt_for_source_port(base, tries, base - 1u16) is .None
+        assert probe_attempt_for_source_port(base, tries, base) == .Some(0u8)
+        t += 1
+    }
+}
+
+test "classify icmp reply validates codes and block boundary" {
+    let key = syn_test_key()
+    let local = syn_test_ip(10, 0, 0, 1)
+    let target = syn_test_ip(10, 0, 0, 2)
+    let base: u16 = 65528u16
+    let tries: u8 = 8u8
+    let local_port = bloodscan.net.src_port_for(base, 7u8)
+    let cookie = bloodscan.net.issue_cookie(key, local, target, local_port, 80u16)
+
+    let raw: u64 = 0
+    while raw < 256 {
+        let code = raw.to_u8()
+        let info = bloodscan.net.IcmpUnreachable {
+            code: code,
+            inner_src_ip: local,
+            inner_dst_ip: target,
+            inner_src_port: local_port,
+            inner_dst_port: 80u16,
+            inner_seq: cookie,
+        }
+        let decision = classify_icmp_reply(key, local, target, base, tries, info)
+        if is_supported_icmp_code(code) {
+            assert decision == SynReplyDecision.Filtered
+        } else {
+            assert decision == SynReplyDecision.Ignore
+        }
+        let forged = bloodscan.net.IcmpUnreachable {
+            code: code,
+            inner_src_ip: local,
+            inner_dst_ip: target,
+            inner_src_port: local_port,
+            inner_dst_port: 80u16,
+            inner_seq: cookie + 1u32,
+        }
+        assert classify_icmp_reply(key, local, target, base, tries, forged)
+            == SynReplyDecision.Ignore
+        raw += 1
+    }
+
+    let out_of_block = bloodscan.net.IcmpUnreachable {
+        code: 3u8,
+        inner_src_ip: local,
+        inner_dst_ip: target,
+        inner_src_port: 65527u16,
+        inner_dst_port: 80u16,
+        inner_seq: cookie,
+    }
+    assert classify_icmp_reply(key, local, target, base, tries, out_of_block)
+        == SynReplyDecision.Ignore
+}
+
+test "retire active probe rejects duplicate and out-of-order replies" {
+    let active = Map.new<u64, u64>()
+    let timers = std.sys.TimerHeap.new()
+    let pool = SlotPool.new(2)
+    let slot = pool.acquire() ?? 999u64
+    assert slot == 0u64
+    pool.set_host_idx(slot, 3u64)
+    pool.set_port(slot, 443u16)
+    let key = syn_probe_key(3u64, 443u16)
+    active.insert(key, slot)
+    timers.set(slot, .Some(1_000u64))
+    assert retire_active_probe(mut active, mut timers, mut pool, key)
+    assert !SlotPool.is_active(pool, slot)
+    assert active.lookup(key).is_none()
+    assert SlotPool.in_flight(pool) == 0u64
+    assert !retire_active_probe(mut active, mut timers, mut pool, key)
+    assert SlotPool.in_flight(pool) == 0u64
+
+    let other = pool.acquire() ?? 999u64
+    assert other < 2u64
+    pool.set_host_idx(other, 3u64)
+    pool.set_port(other, 80u16)
+    active.insert(syn_probe_key(3u64, 80u16), other)
+    timers.set(other, .Some(2_000u64))
+    assert !retire_active_probe(
+        mut active,
+        mut timers,
+        mut pool,
+        syn_probe_key(3u64, 443u16),
+    )
+    assert SlotPool.is_active(pool, other)
+    assert SlotPool.in_flight(pool) == 1u64
 }

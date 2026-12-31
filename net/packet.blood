@@ -46,59 +46,102 @@ pub struct IcmpUnreachable {
 /// bytes), SYN flag, window 65535, and MSS (1460), SACK-permitted, and
 /// window-scale (7) options. Both checksums are computed over zeroed checksum
 /// fields and stored big-endian (52 bytes total).
-pub fn build_syn(
+///
+/// Convenience allocating wrapper for callers that need an owned `Vec`; hot
+/// paths should reuse a scratch buffer with [[build_syn_into]].
+priv fn build_syn(
     src_ip: std.sys.Ipv4Addr,
     dst_ip: std.sys.Ipv4Addr,
     src_port: u16,
     dst_port: u16,
     seq: u32,
 ) -> Vec<u8> {
+    let scratch: [u8; 52] = [0u8; 52]
+    let _ = build_syn_into(mut scratch, src_ip, dst_ip, src_port, dst_port, seq)
     let pkt: Vec<u8> = Vec.with_capacity(SYN_PACKET_LEN)
+    pkt.push_bytes(scratch)
+    pkt
+}
+
+priv fn syn_store_u16(mut out: [u8], at: u64, value: u16) -> u64 {
+    std.bytes.store_u16_be_slice(mut out, at, value)
+    at + 2u64
+}
+
+priv fn syn_store_u32(mut out: [u8], at: u64, value: u32) -> u64 {
+    std.bytes.store_u32_be_slice(mut out, at, value)
+    at + 4u64
+}
+
+/// Write a complete IPv4 + TCP SYN packet into the first 52 bytes of `out`
+/// without allocating. Returns the number of bytes written (52), or 0 when
+/// `out` is shorter than 52 bytes. All 52 bytes are overwritten.
+pub fn build_syn_into(
+    mut out: [u8],
+    src_ip: std.sys.Ipv4Addr,
+    dst_ip: std.sys.Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+) -> u64 {
+    if out.len() < SYN_PACKET_LEN {
+        return 0u64
+    }
+    let at: u64 = 0
 
     // IPv4 header (20 bytes).
-    pkt.push_byte(0x45)
-    pkt.push_byte(0x00)
-    pkt.push_u16_be(SYN_PACKET_LEN.to_u16())
-    pkt.push_u16_be(0)
-    pkt.push_u16_be(0x4000)
-    pkt.push_byte(64)
-    pkt.push_byte(6)
-    pkt.push_u16_be(0)
+    std.bytes.put_byte(mut out, mut at, 0x45)
+    std.bytes.put_byte(mut out, mut at, 0x00)
+    at = syn_store_u16(mut out, at, SYN_PACKET_LEN.to_u16())
+    at = syn_store_u16(mut out, at, 0u16)
+    at = syn_store_u16(mut out, at, 0x4000u16)
+    std.bytes.put_byte(mut out, mut at, 64u8)
+    std.bytes.put_byte(mut out, mut at, 6u8)
+    at = syn_store_u16(mut out, at, 0u16)
+
     let s = src_ip.octets()
-    pkt.push_bytes(s)
+    let si: u64 = 0
+    while si < 4u64 {
+        std.bytes.put_byte(mut out, mut at, s[si])
+        si += 1
+    }
     let d = dst_ip.octets()
-    pkt.push_bytes(d)
-    let ip_checksum = ipv4_checksum(pkt.view_of())
-    pkt.put_u16_be(10, ip_checksum)
+    let di: u64 = 0
+    while di < 4u64 {
+        std.bytes.put_byte(mut out, mut at, d[di])
+        di += 1
+    }
 
     // TCP header (20 bytes).
-    pkt.push_u16_be(src_port)
-    pkt.push_u16_be(dst_port)
-    pkt.push_u32_be(seq)
-    pkt.push_u32_be(0)
-    pkt.push_byte((SYN_TCP_HEADER_LEN / 4).to_u8() << 4)
-    pkt.push_byte(TCP_FLAG_SYN)
-    pkt.push_u16_be(65535)
-    pkt.push_u16_be(0)
-    pkt.push_u16_be(0)
+    at = syn_store_u16(mut out, at, src_port)
+    at = syn_store_u16(mut out, at, dst_port)
+    at = syn_store_u32(mut out, at, seq)
+    at = syn_store_u32(mut out, at, 0u32)
+    std.bytes.put_byte(mut out, mut at, (SYN_TCP_HEADER_LEN / 4).to_u8() << 4)
+    std.bytes.put_byte(mut out, mut at, TCP_FLAG_SYN)
+    at = syn_store_u16(mut out, at, 65535u16)
+    at = syn_store_u16(mut out, at, 0u16)
+    at = syn_store_u16(mut out, at, 0u16)
 
     // 12 bytes of TCP options: MSS, SACK-permitted, window scale, NOP padding.
-    pkt.push_byte(2)
-    pkt.push_byte(4)
-    pkt.push_u16_be(SYN_MSS)
-    pkt.push_byte(4)
-    pkt.push_byte(2)
-    pkt.push_byte(1)
-    pkt.push_byte(1)
-    pkt.push_byte(3)
-    pkt.push_byte(3)
-    pkt.push_byte(SYN_WINDOW_SCALE)
-    pkt.push_byte(1)
+    std.bytes.put_byte(mut out, mut at, 2u8)
+    std.bytes.put_byte(mut out, mut at, 4u8)
+    at = syn_store_u16(mut out, at, SYN_MSS)
+    std.bytes.put_byte(mut out, mut at, 4u8)
+    std.bytes.put_byte(mut out, mut at, 2u8)
+    std.bytes.put_byte(mut out, mut at, 1u8)
+    std.bytes.put_byte(mut out, mut at, 1u8)
+    std.bytes.put_byte(mut out, mut at, 3u8)
+    std.bytes.put_byte(mut out, mut at, 3u8)
+    std.bytes.put_byte(mut out, mut at, SYN_WINDOW_SCALE)
+    std.bytes.put_byte(mut out, mut at, 1u8)
 
+    let ip_checksum = ipv4_checksum(out[0..IPV4_MIN_HEADER_LEN])
+    std.bytes.store_u16_be_slice(mut out, 10u64, ip_checksum)
     let tcp_checksum_value =
-        tcp_checksum(src_ip, dst_ip, pkt.view_of()[IPV4_MIN_HEADER_LEN..SYN_PACKET_LEN])
-    pkt.put_u16_be(IPV4_MIN_HEADER_LEN + 16, tcp_checksum_value)
-    pkt
+        tcp_checksum(src_ip, dst_ip, out[IPV4_MIN_HEADER_LEN..SYN_PACKET_LEN])
+    std.bytes.store_u16_be_slice(mut out, IPV4_MIN_HEADER_LEN + 16u64, tcp_checksum_value)
+    SYN_PACKET_LEN
 }
 
 /// Parse an IPv4 packet carrying TCP. Returns `.None` for malformed,
@@ -352,6 +395,50 @@ test "build_syn matches canonical golden packet" {
         0x07, 0x01,
     ]
     assert std.bytes.eq(pkt.view_of(), expected)
+
+    let scratch: [u8; 52] = [0xffu8; 52]
+    let written = build_syn_into(mut scratch, src, dst, 1234u16, 80u16, 1u32)
+    assert written == 52u64
+    assert std.bytes.eq(scratch, expected)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn build_syn_hot_loop(
+    mut scratch: [u8; 52],
+    src: std.sys.Ipv4Addr,
+    dst: std.sys.Ipv4Addr,
+) -> u64 {
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < 64u64 {
+        let n = build_syn_into(
+            mut scratch,
+            src,
+            dst,
+            (60000u64 + i).to_u16(),
+            (1u64 + i).to_u16(),
+            i.to_u32(),
+        )
+        acc += n + scratch[0].to_u64() + scratch[51].to_u64()
+        i += 1
+    }
+    acc
+}
+
+test "build_syn_into reuses fixed buffer with zero heap allocations" {
+    let src = std.sys.Ipv4Addr.from_octets([10, 0, 0, 1])
+    let dst = std.sys.Ipv4Addr.from_octets([10, 0, 0, 2])
+    let scratch: [u8; 52] = [0u8; 52]
+    let warm = build_syn_into(mut scratch, src, dst, 61000u16, 443u16, 1u32)
+    assert warm == 52u64
+    let acc = build_syn_hot_loop(mut scratch, src, dst)
+    assert acc > 0u64
+    let expected = build_syn(src, dst, 60063u16, 64u16, 63u32)
+    assert std.bytes.eq(scratch, expected.view_of())
+
+    let small: [u8; 51] = [0u8; 51]
+    assert build_syn_into(mut small, src, dst, 1234u16, 80u16, 1u32) == 0u64
+    assert small[0] == 0u8
 }
 
 test "build_syn encodes SYN options and checksums" {
@@ -635,4 +722,112 @@ test "parse_icmp_unreachable rejects truncated and malformed packets" {
     let inner_frag = packet_test_ipv4(inner_src, inner_dst, 6, 0x2000, 5, tcp.view_of()[0..8])
     let pkt_inner_frag = packet_test_icmp(3, 3, inner_frag.view_of())
     assert parse_icmp_unreachable(pkt_inner_frag.view_of()) is .None
+}
+
+test "parser accepts maximum IPv4 IHL and TCP data offset boundaries" {
+    let src = std.sys.Ipv4Addr.from_octets([10, 0, 0, 1])
+    let dst = std.sys.Ipv4Addr.from_octets([10, 0, 0, 2])
+    let none: [u8; 0] = []
+    let options: [u8; 40] = [0u8; 40]
+    let tcp = packet_test_tcp(
+        65000u16,
+        443u16,
+        0x0102_0304u32,
+        0x0506_0708u32,
+        15u8,
+        TCP_FLAG_SYN | TCP_FLAG_ACK,
+        options,
+        none,
+    )
+    let pkt = packet_test_ipv4(src, dst, 6, 0, 15, tcp.view_of())
+    assert pkt.len() == 120u64
+    let parsed = parse_ipv4_tcp(pkt.view_of())
+    match parsed {
+        .Some(reply) => {
+            assert reply.src_port == 65000u16
+            assert reply.dst_port == 443u16
+            assert reply.seq == 0x0102_0304u32
+            assert reply.ack == 0x0506_0708u32
+            assert reply.flags == (TCP_FLAG_SYN | TCP_FLAG_ACK)
+            assert reply.payload_offset == 120u64
+        },
+        .None => assert false,
+    }
+
+    let inner_tcp = packet_test_tcp(1234u16, 80u16, 7u32, 8u32, 5u8, TCP_FLAG_SYN, none, none)
+    let inner = packet_test_ipv4(src, dst, 6, 0, 15, inner_tcp.view_of()[0..8])
+    assert inner.len() == 68u64
+    let icmp = packet_test_icmp(3u8, 3u8, inner.view_of())
+    match parse_icmp_unreachable(icmp.view_of()) {
+        .Some(info) => {
+            assert info.inner_src_port == 1234u16
+            assert info.inner_dst_port == 80u16
+            assert info.inner_seq == 7u32
+        },
+        .None => assert false,
+    }
+}
+
+priv fn packet_fuzz_next(seed: u64) -> u64 {
+    (seed * 1103515245u64 + 12345u64) & 0x7fff_ffffu64
+}
+
+test "parser fuzz corpus rejects truncated and mutated packets without traps" {
+    let src = std.sys.Ipv4Addr.from_octets([192, 168, 1, 10])
+    let dst = std.sys.Ipv4Addr.from_octets([192, 168, 1, 20])
+    let none: [u8; 0] = []
+    let good_tcp = packet_test_tcp(
+        443u16,
+        61000u16,
+        0x0102_0304u32,
+        0x0506_0708u32,
+        5u8,
+        TCP_FLAG_SYN | TCP_FLAG_ACK,
+        none,
+        none,
+    )
+    let good = packet_test_ipv4(src, dst, 6, 0, 5, good_tcp.view_of())
+    assert good.len() == 40u64
+    let cut: u64 = 0
+    while cut < good.len() {
+        assert parse_ipv4_tcp(good.view_of()[0..cut]) is .None
+        let _ = ipv4_checksum(good.view_of()[0..cut])
+        let _ = checksum16(good.view_of()[0..cut])
+        cut += 1
+    }
+    assert cut == 40u64
+
+    let inner = packet_test_ipv4(src, dst, 6, 0, 5, good_tcp.view_of()[0..8])
+    let good_icmp = packet_test_icmp(3u8, 3u8, inner.view_of())
+    assert good_icmp.len() == 56u64
+    cut = 0
+    while cut < good_icmp.len() {
+        assert parse_icmp_unreachable(good_icmp.view_of()[0..cut]) is .None
+        cut += 1
+    }
+    assert cut == 56u64
+
+    let seed = 0x1234_5678u64
+    let i: u64 = 0
+    while i < 512u64 {
+        seed = packet_fuzz_next(seed)
+        let m = packet_test_ipv4(src, dst, 6, 0, 5, good_tcp.view_of())
+        let at = seed % m.len()
+        std.bytes.set_byte(mut m, at, ((seed >> 16) & 0xffu64).to_u8())
+        let _ = parse_ipv4_tcp(m.view_of())
+        let _ = ipv4_checksum(m.view_of())
+        let _ = checksum16(m.view_of())
+        let _ = tcp_checksum(src, dst, m.view_of()[20..m.len()])
+        let trunc_len = (seed >> 8) % (m.len() + 1u64)
+        let _ = parse_ipv4_tcp(m.view_of()[0..trunc_len])
+
+        seed = packet_fuzz_next(seed)
+        let mi = packet_test_icmp(3u8, 3u8, inner.view_of())
+        let iat = seed % mi.len()
+        std.bytes.set_byte(mut mi, iat, ((seed >> 16) & 0xffu64).to_u8())
+        let _ = parse_icmp_unreachable(mi.view_of())
+        let itrunc = (seed >> 8) % (mi.len() + 1u64)
+        let _ = parse_icmp_unreachable(mi.view_of()[0..itrunc])
+        i += 1
+    }
 }

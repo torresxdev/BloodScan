@@ -27,7 +27,7 @@ pub fn TokenBucket.try_take(mut tb: TokenBucket, now_ns: u64) -> bool {
     if now_ns < tb.next_ns {
         return false
     }
-    tb.next_ns = now_ns + tb.interval_ns
+    tb.next_ns = std.u64.saturating_add(now_ns, tb.interval_ns)
     true
 }
 
@@ -204,4 +204,12 @@ test "backpressure aborts after five seconds stalled at one" {
     assert bc.current_cap() == 1
     bc.on_clean_completion()
     assert bc.current_cap() == 2
+}
+
+test "token bucket saturates next deadline at u64 max" {
+    let edge = TokenBucket.new(1u64, std.u64.MAX - 10u64)
+    assert edge.try_take(std.u64.MAX - 10u64)
+    assert edge.wait_ns(std.u64.MAX).is_none()
+    assert edge.try_take(std.u64.MAX)
+    assert edge.try_take(std.u64.MAX)
 }

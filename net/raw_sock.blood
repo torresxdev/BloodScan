@@ -23,6 +23,8 @@ pub extern service RawSockSys {
     priv fn src_ip(dst_ip_host: u32, mut out_src_ip_host: u32) -> i32 fails { std.os.Errno } = "bs_raw_src_ip";
 
     priv fn close(fd: i32) -> i32 fails { std.os.Errno } = "bs_raw_close";
+
+    priv fn collect_listen_ports(mut out: [u16]) -> i64 fails { std.os.Errno } = "bs_collect_listen_ports";
 }
 
 /// Probe whether `CAP_NET_RAW` allows opening a raw IPv4 transmit socket.
@@ -79,4 +81,11 @@ pub fn src_ip(dst_ip_host: u32) -> u32 needs { RawSockSys } fails { std.os.Errno
 /// Close a raw socket descriptor.
 pub fn close(fd: i32) needs { RawSockSys } fails { std.os.Errno } {
     let _ = RawSockSys.close(fd)?
+}
+
+/// Collect LISTEN local TCP ports from `/proc/net/tcp{,6}` into `out`, bounded
+/// by `out.len()`. Returns the number of ports written.
+pub fn collect_listen_ports(mut out: [u16]) -> u64 needs { RawSockSys } fails { std.os.Errno } {
+    let count = RawSockSys.collect_listen_ports(mut out)?
+    count.to_u64()
 }

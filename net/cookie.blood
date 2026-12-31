@@ -174,3 +174,10 @@ test "src_port_for adds attempt and saturates at u16 max" {
     assert src_port_for(65535, 1) == 65535
     assert src_port_for(65530, 255) == 65535
 }
+
+test "cookie plus one wraps modulo two to the thirty-second" {
+    assert cookie_plus_one(0u32) == 1u32
+    assert cookie_plus_one(41u32) == 42u32
+    assert cookie_plus_one(std.u32.MAX - 1u32) == std.u32.MAX
+    assert cookie_plus_one(std.u32.MAX) == 0u32
+}

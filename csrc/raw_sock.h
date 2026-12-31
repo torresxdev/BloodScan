@@ -53,6 +53,11 @@ int32_t bs_raw_src_ip(uint32_t dst_ip_host, uint32_t *out_src_ip_host);
 /// Returns 0 on success, or a negative errno on failure.
 int32_t bs_raw_close(int32_t fd);
 
+/// Stream /proc/net/tcp and /proc/net/tcp6, collecting LISTEN (0A) local TCP
+/// ports into out up to cap entries. Missing /proc files are treated as empty.
+/// Returns the number of ports written, or a negative errno on I/O failure.
+int64_t bs_collect_listen_ports(uint16_t *out, uint64_t cap);
+
 #ifdef __cplusplus
 }
 #endif

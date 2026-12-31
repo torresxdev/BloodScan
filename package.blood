@@ -15,6 +15,7 @@ Package {
             "bs_raw_recv",
             "bs_raw_src_ip",
             "bs_raw_close",
+            "bs_collect_listen_ports",
         ]
         common: Link {
             c_sources: ["csrc/raw_sock.c"]

@@ -463,7 +463,6 @@ pub fn run_connect(
         }
         if interrupted_now {
             let event_now = std.sys.Clock.now()
-            cleanup_engine(mut poll, mut timers, mut pool, configured_cap)
             state.finalize_interrupted(event_now)
             let hi: u64 = 0
             while hi < host_count {
@@ -488,6 +487,7 @@ pub fn run_connect(
                 }
                 hi += 1
             }
+            cleanup_engine(mut poll, mut timers, mut pool, configured_cap)
             let summary = state.summary()
             let hosts = state.into_host_results()
             interrupted = true
@@ -1588,6 +1588,54 @@ test "connect multi-host interrupt marks only unfinished hosts interrupted" {
         assert saw_h0 && saw_h1
         assert std.sim.NetCtrl.open_socket_count() == 2
         assert std.sim.NetCtrl.live_pollers().len() == 0
+    }
+}
+
+test "connect cleans up when interrupted callback fails" {
+    provide {
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.SimTapeStore,
+        std.sim.NetEnv,
+    } {
+        std.sim.Env.seed(14u64)
+        let (signal_client, signal_server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move signal_client)
+        defer std.sys.Net.close_quiet(move signal_server)
+        let signal_raw = signal_client.borrow().raw_fd()
+        let msg: [u8; 1] = b"x"
+        let _ = std.sys.Net.send(signal_server, msg)?
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 1_000_000_000u64 })
+        let ip = std.sys.IpAddr.parse("127.0.0.1")?
+        let hostnames: Vec<str> = []
+        let plan = ScanPlan {
+            targets: [ScanTarget {
+                ip: ip,
+                link: "loopback",
+                hostnames: hostnames,
+            }],
+            ports: [18420u16],
+            options: ScanOptions {
+                timeout_ms: 5000,
+                tries: 1,
+                concurrency: 2,
+                rate_pps: 0,
+            },
+        }
+        let caught = try {
+            let _ = run_connect(plan, .Some(signal_raw), { ev => {
+                if ev is .HostDone { .. } {
+                    fail CallbackFailure { code: 77u64 }
+                }
+            } })?
+            0u64
+        } catch {
+            ConnectError { .. } => 1u64,
+            CallbackFailure { code } => code,
+        }
+        assert caught == 77u64
+        assert std.sim.NetCtrl.open_socket_count() == 2u64
+        assert std.sim.NetCtrl.live_pollers().len() == 0u64
     }
 }
 

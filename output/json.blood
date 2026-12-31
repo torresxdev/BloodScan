@@ -767,3 +767,70 @@ test "encode ndjson open port progress host done and scan end parse" {
     assert sc.field("complete").as_bool()? == true
     assert sc.field("interrupted").as_bool()? == false
 }
+
+test "ndjson escapes odd hostnames and strips terminal controls" {
+    let raw = "host"
+    raw.push("\"")
+    raw.push("\\")
+    raw.push(std.text.from_scalar(27))
+    raw.push("]0;window-title")
+    raw.push(std.text.from_scalar(7))
+    raw.push(std.text.from_scalar(127))
+    raw.push("\n")
+    raw.push("tail")
+    let expected = "host"
+    expected.push("\"")
+    expected.push("\\")
+    expected.push("tail")
+
+    let hosts = [JsonHostView {
+        ip: "127.0.0.1",
+        family: "ipv4",
+        link: "loopback",
+        hostnames: [raw.clone()],
+        open_ports: [22],
+        counts: bloodscan.scan.HostCounts {
+            scanned: 1,
+            open: 1,
+            closed: 0,
+            filtered: 0,
+            unknown: 0,
+        },
+        duration_ms: 0,
+    }]
+    let options = JsonOptionsView {
+        ports: "1-65535",
+        timeout_ms: 1000,
+        tries: 1,
+        concurrency: 4096,
+        rate_pps: 0,
+        exclude: [raw.clone()],
+        all_addresses: false,
+    }
+    let line = encode_ndjson_scan_start(
+        "0.1.0",
+        "connect",
+        "auto",
+        "2026-12-30T12:00:00Z",
+        [raw.clone()],
+        hosts,
+        options,
+    )
+    let cursor = std.json.Cursor.new(line)
+    assert cursor.field("targets").index(0).as_str()? == expected
+    assert cursor.field("hosts").index(0).field("hostnames").index(0).as_str()? == expected
+    assert cursor.field("options").field("exclude").index(0).as_str()? == expected
+
+    let open_line = encode_ndjson_open_port(raw, 22)
+    let open_cursor = std.json.Cursor.new(open_line)
+    assert open_cursor.field("ip").as_str()? == expected
+
+    let warning_line = encode_ndjson_warning(DiagnosticEntry {
+        code: "target_excluded",
+        message: raw.clone(),
+        target: .Some(raw),
+    })
+    let warning_cursor = std.json.Cursor.new(warning_line)
+    assert warning_cursor.field("message").as_str()? == expected
+    assert warning_cursor.field("target").as_str()? == expected
+}
