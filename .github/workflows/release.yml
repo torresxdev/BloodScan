@@ -134,7 +134,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
-          args=(--title "BloodScan ${TAG}" --generate-notes)
+          args=(--repo "$GITHUB_REPOSITORY" --title "BloodScan ${TAG}" --generate-notes)
           case "$TAG" in
             v0.*|*-*) args+=(--prerelease) ;;
           esac
