@@ -80,6 +80,23 @@ Same protocol before updating the local baseline from 2.4.1 to 4.0.1.
 
 ---
 
+## Stage 2a + Stage 3 — SYN engine, Nmap handoff, banner (2026-12-30)
+
+Local validation of the new raw L3 SYN engine, Nmap handoff and embedded TTY
+banner (before commit/release):
+
+| Check | Result |
+| --- | --- |
+| `blood check` + `blood test` + `blood lint` + `blood build` | **PASS** — 156/156 tests, lint exit 0 (2 pre-existing advice notes in `output/json.blood`), build succeeds |
+| `tests/netns.sh smoke ./bloodscan` | **PASS** — connect S1/S2/S4/S5 on loopback v4/v6 + nftables |
+| `tests/netns.sh syn-smoke ./bloodscan` | **PASS** — SYN S1/S2/S4/S5 on 127.0.0.1 (loopback) |
+| `tests/netns.sh e2e ./bloodscan` | **PASS** — formats/tee, S3 dense-open, signals, pacing, quiet/TERM=dumb, excluded targets, fake-Nmap handoff (argv, ranges, IPv4/IPv6, passthrough, missing/non-zero, `-o` excludes Nmap) |
+| `tests/netns.sh veth-smoke --require-veth ./bloodscan` | **PASS** — T1 veth connect + SYN (3 open, 17 closed) |
+| `tests/netns.sh tun-smoke --require-tun ./bloodscan` | **PASS** — T1-tun `ARPHRD_NONE` connect + SYN (3 open, 17 closed) |
+| **B9 loopback SYN all-filtered 65,535 ports (defaults)** | **1.806 s wall / `duration_ms=1804`**, counts `filtered=65535`, `engine=syn`, concurrency 65,536, rate 100,000 pps — **meets ≤3 s loopback target** (physical LAN/veth benchmark pending) |
+| Non-capable `--mode syn` | exit 1, `cap_net_raw_required`; `--mode auto` falls back to connect with `syn_fallback_connect` warning |
+| Banner | embedded consts byte-equal to `assets/`; TTY/width/color/NO_COLOR/TERM=dumb/`--banner` rules covered by unit + PTY tests; structured modes stdout clean |
+
 ## Stage 0.5 — Feasibility Spike (2026-12-30) — Verdict: GO
 
 Throwaway spikes run in isolated packages before starting Stage 1.

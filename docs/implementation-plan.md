@@ -253,7 +253,7 @@ Acceptance:
   exits cleanly; `ulimit -n 256` scan completes with zero lost ports.
 - Gates green locally and in CI; hot-loop `@budget` test passes.
 
-### Stage 2a — v0.2 Stateless SYN over raw L3 (IPv4)
+### Stage 2a — v0.2 Stateless SYN over raw L3 (IPv4) (done)
 
 Tasks:
 
@@ -316,7 +316,7 @@ ceiling):
 - Acceptance: higher pps or lower CPU than 2a on T1/T3 with no regression on
   B1/B3 and bounded ring RSS (D2).
 
-### Stage 3 — v0.3 Nmap handoff, banner and polish
+### Stage 3 — v0.3 Nmap handoff, banner and polish (done)
 
 1. **Nmap handoff** (`output/nmap.blood`): human mode only; skipped for
    `--no-nmap`, `--quiet`, `--json`, `--ndjson`. Per host in target order,
@@ -392,7 +392,9 @@ never interleave. Cleared on completion.
 - Embedded as `const` strings in `ui/banner.blood` (Blood 0.0.26 has no
   `@embed`), with a test asserting byte parity with `assets/`.
 - Shown only if `std.sys.Stdio.is_tty(2)`, not `TERM=dumb`, and none of
-  `--json`, `--ndjson`, `--quiet`, `--no-banner`.
+  `--json`, `--ndjson`, `--quiet`, `--no-banner`. `--banner` forces the banner
+  for non-TTY/`TERM=dumb` sessions but is still suppressed by `--quiet`,
+  `--no-banner`, and structured output modes.
 - Width: open `/dev/tty` with `std.sys.Fs.open` → `std.sys.Tty.winsize(fd)`
   (takes a `std.os.Fd`, not an `i32`) → close; fall back to `COLUMNS`. Width
   < 89 or unknown → one compact header line instead of the art.
@@ -403,11 +405,10 @@ never interleave. Cleared on completion.
 
 ## 12. Immediate Next Steps
 
-1. Start **Stage 2a (v0.2 Stateless SYN over raw L3 IPv4)**: `csrc/raw_sock.c/.h`,
-   `net/checksum.blood`, `net/cookie.blood`, `net/packet.blood`,
-   `net/raw_sock.blood`, `scan/syn.blood`, `main.blood` `--mode auto|syn`
-   wiring, rootless netns T0/T1/T1-tun SYN parity tests, and B9
-   all-filtered benchmarks in [BENCHMARKS.md](../BENCHMARKS.md).
+1. Start **Stage 4 (v0.4 Hardening, performance, packaging)**: stress suite
+   C1–C6, malformed-response resilience, `blood profile`/allocation audit,
+   physical LAN benchmarks B2/B6/B9, optional raw IPv6 SYN, release packaging
+   and `setcap cap_net_raw+ep` docs.
 
 ## 13. Post-v1 Direction
 

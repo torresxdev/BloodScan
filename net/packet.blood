@@ -1,0 +1,638 @@
+namespace bloodscan.net
+
+pub const TCP_FLAG_FIN: u8 = 0x01
+pub const TCP_FLAG_SYN: u8 = 0x02
+pub const TCP_FLAG_RST: u8 = 0x04
+pub const TCP_FLAG_PSH: u8 = 0x08
+pub const TCP_FLAG_ACK: u8 = 0x10
+pub const TCP_FLAG_URG: u8 = 0x20
+
+priv const IPV4_MIN_HEADER_LEN: u64 = 20
+priv const TCP_MIN_HEADER_LEN: u64 = 20
+// IPv4 header (20) + TCP header (20) + 12 bytes of SYN options.
+priv const SYN_PACKET_LEN: u64 = 52
+priv const SYN_TCP_HEADER_LEN: u64 = 32
+priv const SYN_MSS: u16 = 1460
+priv const SYN_WINDOW_SCALE: u8 = 7
+
+@derive(Copy, Eq)
+pub struct ParsedTcpReply {
+    pub src_ip: std.sys.Ipv4Addr,
+    pub dst_ip: std.sys.Ipv4Addr,
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub seq: u32,
+    pub ack: u32,
+    pub flags: u8,
+    /// Byte offset from the start of the IPv4 packet to the TCP payload.
+    pub payload_offset: u64,
+}
+
+@derive(Copy, Eq)
+pub struct IcmpUnreachable {
+    pub code: u8,
+    pub inner_src_ip: std.sys.Ipv4Addr,
+    pub inner_dst_ip: std.sys.Ipv4Addr,
+    pub inner_src_port: u16,
+    pub inner_dst_port: u16,
+    pub inner_seq: u32,
+}
+
+/// Build a complete IPv4 + TCP SYN packet for raw L3 transmission
+/// (`IP_HDRINCL`).
+///
+/// The IPv4 header has IHL 5, DF set, TTL 64, protocol TCP, and a valid header
+/// checksum. The TCP header has data offset 8 (32 bytes: 20 base + 12 option
+/// bytes), SYN flag, window 65535, and MSS (1460), SACK-permitted, and
+/// window-scale (7) options. Both checksums are computed over zeroed checksum
+/// fields and stored big-endian (52 bytes total).
+pub fn build_syn(
+    src_ip: std.sys.Ipv4Addr,
+    dst_ip: std.sys.Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+) -> Vec<u8> {
+    let pkt: Vec<u8> = Vec.with_capacity(SYN_PACKET_LEN)
+
+    // IPv4 header (20 bytes).
+    pkt.push_byte(0x45)
+    pkt.push_byte(0x00)
+    pkt.push_u16_be(SYN_PACKET_LEN.to_u16())
+    pkt.push_u16_be(0)
+    pkt.push_u16_be(0x4000)
+    pkt.push_byte(64)
+    pkt.push_byte(6)
+    pkt.push_u16_be(0)
+    let s = src_ip.octets()
+    pkt.push_bytes(s)
+    let d = dst_ip.octets()
+    pkt.push_bytes(d)
+    let ip_checksum = ipv4_checksum(pkt.view_of())
+    pkt.put_u16_be(10, ip_checksum)
+
+    // TCP header (20 bytes).
+    pkt.push_u16_be(src_port)
+    pkt.push_u16_be(dst_port)
+    pkt.push_u32_be(seq)
+    pkt.push_u32_be(0)
+    pkt.push_byte((SYN_TCP_HEADER_LEN / 4).to_u8() << 4)
+    pkt.push_byte(TCP_FLAG_SYN)
+    pkt.push_u16_be(65535)
+    pkt.push_u16_be(0)
+    pkt.push_u16_be(0)
+
+    // 12 bytes of TCP options: MSS, SACK-permitted, window scale, NOP padding.
+    pkt.push_byte(2)
+    pkt.push_byte(4)
+    pkt.push_u16_be(SYN_MSS)
+    pkt.push_byte(4)
+    pkt.push_byte(2)
+    pkt.push_byte(1)
+    pkt.push_byte(1)
+    pkt.push_byte(3)
+    pkt.push_byte(3)
+    pkt.push_byte(SYN_WINDOW_SCALE)
+    pkt.push_byte(1)
+
+    let tcp_checksum_value =
+        tcp_checksum(src_ip, dst_ip, pkt.view_of()[IPV4_MIN_HEADER_LEN..SYN_PACKET_LEN])
+    pkt.put_u16_be(IPV4_MIN_HEADER_LEN + 16, tcp_checksum_value)
+    pkt
+}
+
+/// Parse an IPv4 packet carrying TCP. Returns `.None` for malformed,
+/// truncated, non-TCP, or fragmented packets, or for invalid IHL/data offset.
+pub fn parse_ipv4_tcp(packet: [u8]) -> Option<ParsedTcpReply> {
+    let outer = parse_ipv4_header(packet, 6, TCP_MIN_HEADER_LEN)?
+    // `parse_ipv4_header` guarantees ihl + min_payload <= total <= packet.len().
+    if outer.total < outer.ihl + TCP_MIN_HEADER_LEN {
+        return .None
+    }
+    let data_offset_words = packet[outer.ihl + 12] >> 4
+    if data_offset_words < 5 {
+        return .None
+    }
+    let tcp_header_len = data_offset_words.to_u64() * 4
+    if outer.ihl + tcp_header_len > outer.total {
+        return .None
+    }
+    let src_port = std.bytes.load_u16_be(packet, outer.ihl)
+    let dst_port = std.bytes.load_u16_be(packet, outer.ihl + 2)
+    let seq = std.bytes.load_u32_be(packet, outer.ihl + 4)
+    let ack = std.bytes.load_u32_be(packet, outer.ihl + 8)
+    let flags = packet[outer.ihl + 13]
+    let src_ip = std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(packet, 12))
+    let dst_ip = std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(packet, 16))
+    .Some(ParsedTcpReply {
+        src_ip: src_ip,
+        dst_ip: dst_ip,
+        src_port: src_port,
+        dst_port: dst_port,
+        seq: seq,
+        ack: ack,
+        flags: flags,
+        payload_offset: outer.ihl + tcp_header_len,
+    })
+}
+
+/// Parse an IPv4 ICMP destination-unreachable packet with a quoted IPv4+TCP
+/// header. Accepts ICMP type 3 codes 0, 1, 2, 3, 9, 10, and 13.
+///
+/// The quote must contain the full inner IPv4 header (honoring its IHL) plus
+/// at least the first 8 bytes of the inner TCP header. Returns `.None`
+/// otherwise.
+pub fn parse_icmp_unreachable(packet: [u8]) -> Option<IcmpUnreachable> {
+    let outer = parse_ipv4_header(packet, 1, 8)?
+    if outer.total < outer.ihl + 8 {
+        return .None
+    }
+    let icmp_off = outer.ihl
+    if packet[icmp_off] != 3 {
+        return .None
+    }
+    let code = packet[icmp_off + 1]
+    if code != 0
+        && code != 1
+        && code != 2
+        && code != 3
+        && code != 9
+        && code != 10
+        && code != 13
+    {
+        return .None
+    }
+    let quote_off = icmp_off + 8
+    let quote_len = outer.total - quote_off
+    if quote_len < IPV4_MIN_HEADER_LEN + 8 {
+        return .None
+    }
+    if (packet[quote_off] >> 4) != 4 {
+        return .None
+    }
+    let inner_ihl_words = packet[quote_off] & 0x0f
+    if inner_ihl_words < 5 {
+        return .None
+    }
+    let inner_ihl = inner_ihl_words.to_u64() * 4
+    if inner_ihl + 8 > quote_len {
+        return .None
+    }
+    if packet[quote_off + 9] != 6 {
+        return .None
+    }
+    let inner_frag = std.bytes.load_u16_be(packet, quote_off + 6)
+    if (inner_frag & 0x3fff) != 0 {
+        return .None
+    }
+    let inner_src_ip = std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(packet, quote_off + 12))
+    let inner_dst_ip = std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(packet, quote_off + 16))
+    let inner_tcp = quote_off + inner_ihl
+    let inner_src_port = std.bytes.load_u16_be(packet, inner_tcp)
+    let inner_dst_port = std.bytes.load_u16_be(packet, inner_tcp + 2)
+    let inner_seq = std.bytes.load_u32_be(packet, inner_tcp + 4)
+    .Some(IcmpUnreachable {
+        code: code,
+        inner_src_ip: inner_src_ip,
+        inner_dst_ip: inner_dst_ip,
+        inner_src_port: inner_src_port,
+        inner_dst_port: inner_dst_port,
+        inner_seq: inner_seq,
+    })
+}
+
+@derive(Copy)
+priv struct Ipv4Header {
+    ihl: u64,
+    total: u64,
+}
+
+priv fn parse_ipv4_header(
+    packet: [u8],
+    expected_protocol: u8,
+    min_payload: u64,
+) -> Option<Ipv4Header> {
+    if packet.len() < IPV4_MIN_HEADER_LEN {
+        return .None
+    }
+    if (packet[0] >> 4) != 4 {
+        return .None
+    }
+    let ihl_words = packet[0] & 0x0f
+    if ihl_words < 5 {
+        return .None
+    }
+    let ihl = ihl_words.to_u64() * 4
+    if ihl > packet.len() {
+        return .None
+    }
+    let total = std.bytes.load_u16_be(packet, 2).to_u64()
+    if total < ihl + min_payload || total > packet.len() {
+        return .None
+    }
+    let frag = std.bytes.load_u16_be(packet, 6)
+    if (frag & 0x3fff) != 0 {
+        return .None
+    }
+    if packet[9] != expected_protocol {
+        return .None
+    }
+    .Some(Ipv4Header { ihl: ihl, total: total })
+}
+
+// ---------------------------------------------------------------------------
+// Test helpers and tests
+// ---------------------------------------------------------------------------
+
+priv fn packet_test_ipv4(
+    src: std.sys.Ipv4Addr,
+    dst: std.sys.Ipv4Addr,
+    proto: u8,
+    frag: u16,
+    ihl_words: u8,
+    payload: [u8],
+) -> Vec<u8> {
+    let pkt: Vec<u8> = Vec.with_capacity(64)
+    pkt.push_byte(0x40u8 | ihl_words)
+    pkt.push_byte(0)
+    let total = (ihl_words.to_u64() * 4 + payload.len()).to_u16()
+    pkt.push_u16_be(total)
+    pkt.push_u16_be(0)
+    pkt.push_u16_be(frag)
+    pkt.push_byte(64)
+    pkt.push_byte(proto)
+    pkt.push_u16_be(0)
+    pkt.push_bytes(src.octets())
+    pkt.push_bytes(dst.octets())
+    let header_len = ihl_words.to_u64() * 4
+    let options_len = if header_len > IPV4_MIN_HEADER_LEN {
+        header_len - IPV4_MIN_HEADER_LEN
+    } else {
+        0u64
+    }
+    let k: u64 = 0
+    while k < options_len {
+        pkt.push_byte(0)
+        k += 1
+    }
+    pkt.push_bytes(payload)
+    pkt
+}
+
+priv fn packet_test_tcp(
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    data_offset_words: u8,
+    flags: u8,
+    options: [u8],
+    payload: [u8],
+) -> Vec<u8> {
+    let tcp: Vec<u8> = Vec.with_capacity(32)
+    tcp.push_u16_be(src_port)
+    tcp.push_u16_be(dst_port)
+    tcp.push_u32_be(seq)
+    tcp.push_u32_be(ack)
+    tcp.push_byte(data_offset_words << 4)
+    tcp.push_byte(flags)
+    tcp.push_u16_be(65535)
+    tcp.push_u16_be(0)
+    tcp.push_u16_be(0)
+    tcp.push_bytes(options)
+    tcp.push_bytes(payload)
+    tcp
+}
+
+priv fn packet_test_icmp(kind: u8, code: u8, quote: [u8]) -> Vec<u8> {
+    let icmp: Vec<u8> = Vec.with_capacity(8 + quote.len())
+    icmp.push_byte(kind)
+    icmp.push_byte(code)
+    icmp.push_u16_be(0)
+    icmp.push_u32_be(0)
+    icmp.push_bytes(quote)
+    packet_test_ipv4(
+        std.sys.Ipv4Addr.from_octets([10, 0, 0, 2]),
+        std.sys.Ipv4Addr.from_octets([10, 0, 0, 1]),
+        1,
+        0,
+        5,
+        icmp.view_of(),
+    )
+}
+
+test "build_syn matches canonical golden packet" {
+    let src = std.sys.Ipv4Addr.from_octets([10, 0, 0, 1])
+    let dst = std.sys.Ipv4Addr.from_octets([10, 0, 0, 2])
+    let pkt = build_syn(src, dst, 1234, 80, 1)
+    assert pkt.len() == 52
+    assert pkt[0] == 0x45
+    assert pkt[1] == 0x00
+    assert std.bytes.load_u16_be(pkt.view_of(), 2) == 52
+    assert std.bytes.load_u16_be(pkt.view_of(), 6) == 0x4000
+    assert pkt[8] == 64
+    assert pkt[9] == 6
+    assert std.bytes.load_u16_be(pkt.view_of(), 10) == 0x26c2
+    assert std.bytes.load_u16_be(pkt.view_of(), 20) == 1234
+    assert std.bytes.load_u16_be(pkt.view_of(), 22) == 80
+    assert std.bytes.load_u32_be(pkt.view_of(), 24) == 1
+    assert std.bytes.load_u32_be(pkt.view_of(), 28) == 0
+    assert pkt[32] == 0x80
+    assert pkt[33] == TCP_FLAG_SYN
+    assert std.bytes.load_u16_be(pkt.view_of(), 34) == 65535
+    assert std.bytes.load_u16_be(pkt.view_of(), 36) == 0x4ff2
+    assert std.bytes.load_u16_be(pkt.view_of(), 38) == 0
+
+    let expected: [u8; 52] = [
+        0x45, 0x00, 0x00, 0x34, 0x00, 0x00, 0x40, 0x00, 0x40, 0x06,
+        0x26, 0xc2, 0x0a, 0x00, 0x00, 0x01, 0x0a, 0x00, 0x00, 0x02,
+        0x04, 0xd2, 0x00, 0x50, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+        0x00, 0x00, 0x80, 0x02, 0xff, 0xff, 0x4f, 0xf2, 0x00, 0x00,
+        0x02, 0x04, 0x05, 0xb4, 0x04, 0x02, 0x01, 0x01, 0x03, 0x03,
+        0x07, 0x01,
+    ]
+    assert std.bytes.eq(pkt.view_of(), expected)
+}
+
+test "build_syn encodes SYN options and checksums" {
+    let src = std.sys.Ipv4Addr.from_octets([192, 168, 1, 10])
+    let dst = std.sys.Ipv4Addr.from_octets([192, 168, 1, 20])
+    let pkt = build_syn(src, dst, 61000, 443, 0xdead_beef)
+    assert pkt.len() == 52
+    assert pkt[0] == 0x45
+    assert pkt[32] == 0x80
+    assert pkt[33] == TCP_FLAG_SYN
+    assert pkt[40] == 2
+    assert pkt[41] == 4
+    assert std.bytes.load_u16_be(pkt.view_of(), 42) == 1460
+    assert pkt[44] == 4
+    assert pkt[45] == 2
+    assert pkt[48] == 3
+    assert pkt[49] == 3
+    assert pkt[50] == 7
+    assert ipv4_checksum(pkt.view_of()[0..20]) == 0
+    assert tcp_checksum(src, dst, pkt.view_of()[20..52]) == 0
+    assert std.bytes.load_u32_be(pkt.view_of(), 24) == 0xdead_beef
+}
+
+test "parse_ipv4_tcp roundtrips built SYN" {
+    let src = std.sys.Ipv4Addr.from_octets([10, 0, 0, 1])
+    let dst = std.sys.Ipv4Addr.from_octets([10, 0, 0, 2])
+    let pkt = build_syn(src, dst, 1234, 80, 0x0102_0304)
+    let parsed = parse_ipv4_tcp(pkt.view_of())
+    match parsed {
+        .Some(reply) => {
+            assert reply.src_ip == src
+            assert reply.dst_ip == dst
+            assert reply.src_port == 1234
+            assert reply.dst_port == 80
+            assert reply.seq == 0x0102_0304
+            assert reply.ack == 0
+            assert reply.flags == TCP_FLAG_SYN
+            assert reply.payload_offset == 52
+        },
+        .None => assert false,
+    }
+}
+
+test "parse_ipv4_tcp parses reply with IP options and payload" {
+    let src = std.sys.Ipv4Addr.from_octets([192, 168, 1, 20])
+    let dst = std.sys.Ipv4Addr.from_octets([192, 168, 1, 10])
+    let options: [u8; 12] = [
+        0x02, 0x04, 0x05, 0xb4, 0x04, 0x02, 0x01, 0x01, 0x03, 0x03, 0x07, 0x01,
+    ]
+    let payload: [u8; 3] = [0xaa, 0xbb, 0xcc]
+    let tcp = packet_test_tcp(443, 61000, 1000, 2001, 8, TCP_FLAG_SYN | TCP_FLAG_ACK, options, payload)
+    let pkt = packet_test_ipv4(src, dst, 6, 0, 6, tcp.view_of())
+    let total = pkt.len()
+    assert total == 59
+    let parsed = parse_ipv4_tcp(pkt.view_of())
+    match parsed {
+        .Some(reply) => {
+            assert reply.src_ip == src
+            assert reply.dst_ip == dst
+            assert reply.src_port == 443
+            assert reply.dst_port == 61000
+            assert reply.seq == 1000
+            assert reply.ack == 2001
+            assert reply.flags == (TCP_FLAG_SYN | TCP_FLAG_ACK)
+            assert reply.payload_offset == 56
+        },
+        .None => assert false,
+    }
+
+    // Trailing link-layer padding beyond total_length is tolerated.
+    pkt.push_byte(0)
+    pkt.push_byte(0)
+    pkt.push_byte(0)
+    pkt.push_byte(0)
+    let padded = parse_ipv4_tcp(pkt.view_of())
+    match padded {
+        .Some(again) => assert again.payload_offset == 56,
+        .None => assert false,
+    }
+}
+
+test "parse_ipv4_tcp rejects truncated and malformed packets" {
+    let src = std.sys.Ipv4Addr.from_octets([10, 0, 0, 1])
+    let dst = std.sys.Ipv4Addr.from_octets([10, 0, 0, 2])
+    let none: [u8; 0] = []
+    let empty: [u8; 0] = []
+    assert parse_ipv4_tcp(empty) is .None
+    let short19: [u8; 19] = [
+        0x45, 0, 0, 20, 0, 0, 0x40, 0, 64, 6, 0, 0, 10, 0, 0, 1, 10, 0, 0,
+    ]
+    assert parse_ipv4_tcp(short19) is .None
+
+    let tcp = packet_test_tcp(1234, 80, 7, 8, 5, TCP_FLAG_ACK, none, none)
+    let good = packet_test_ipv4(src, dst, 6, 0, 5, tcp.view_of())
+    assert parse_ipv4_tcp(good.view_of()) is .Some(_)
+
+    // Truncated at every tail length shorter than total_length.
+    assert parse_ipv4_tcp(good.view_of()[0..39]) is .None
+    assert parse_ipv4_tcp(good.view_of()[0..20]) is .None
+
+    let wrong_version = packet_test_ipv4(src, dst, 6, 0, 5, tcp.view_of())
+    wrong_version.put_u16_be(0, 0x6500)
+    assert parse_ipv4_tcp(wrong_version.view_of()) is .None
+
+    let bad_ihl = packet_test_ipv4(src, dst, 6, 0, 4, tcp.view_of())
+    assert (bad_ihl[0] & 0x0f) == 4
+    assert parse_ipv4_tcp(bad_ihl.view_of()) is .None
+
+    let bad_total_low = packet_test_ipv4(src, dst, 6, 0, 5, tcp.view_of())
+    bad_total_low.put_u16_be(2, 39)
+    assert parse_ipv4_tcp(bad_total_low.view_of()) is .None
+
+    let bad_total_zero = packet_test_ipv4(src, dst, 6, 0, 5, tcp.view_of())
+    bad_total_zero.put_u16_be(2, 0)
+    assert parse_ipv4_tcp(bad_total_zero.view_of()) is .None
+
+    let wrong_proto = packet_test_ipv4(src, dst, 17, 0, 5, tcp.view_of())
+    assert parse_ipv4_tcp(wrong_proto.view_of()) is .None
+
+    let frag_offset = packet_test_ipv4(src, dst, 6, 0x0001, 5, tcp.view_of())
+    assert parse_ipv4_tcp(frag_offset.view_of()) is .None
+
+    let more_fragments = packet_test_ipv4(src, dst, 6, 0x2000, 5, tcp.view_of())
+    assert parse_ipv4_tcp(more_fragments.view_of()) is .None
+
+    let bad_tcp_offset = packet_test_ipv4(
+        src,
+        dst,
+        6,
+        0,
+        5,
+        packet_test_tcp(1234, 80, 7, 8, 4, TCP_FLAG_ACK, none, none).view_of(),
+    )
+    assert parse_ipv4_tcp(bad_tcp_offset.view_of()) is .None
+
+    let tcp_offset_beyond_total = packet_test_ipv4(
+        src,
+        dst,
+        6,
+        0,
+        5,
+        packet_test_tcp(1234, 80, 7, 8, 12, TCP_FLAG_ACK, none, none).view_of(),
+    )
+    assert parse_ipv4_tcp(tcp_offset_beyond_total.view_of()) is .None
+
+    let ihl_beyond_packet = packet_test_ipv4(src, dst, 6, 0, 6, tcp.view_of())
+    ihl_beyond_packet.put_u16_be(0, 0x4f00)
+    assert parse_ipv4_tcp(ihl_beyond_packet.view_of()) is .None
+}
+
+test "parse_icmp_unreachable accepts all supported codes" {
+    let inner_src = std.sys.Ipv4Addr.from_octets([10, 0, 0, 1])
+    let inner_dst = std.sys.Ipv4Addr.from_octets([10, 0, 0, 2])
+    let none: [u8; 0] = []
+    let tcp = packet_test_tcp(1234, 80, 0x1122_3344, 0, 5, TCP_FLAG_SYN, none, none)
+    let inner = packet_test_ipv4(inner_src, inner_dst, 6, 0, 5, tcp.view_of()[0..8])
+    assert inner.len() == 28
+    let codes: [u8; 7] = [0, 1, 2, 3, 9, 10, 13]
+    let i: u64 = 0
+    while i < codes.len() {
+        let pkt = packet_test_icmp(3, codes[i], inner.view_of())
+        let parsed = parse_icmp_unreachable(pkt.view_of())
+        match parsed {
+            .Some(info) => {
+                assert info.code == codes[i]
+                assert info.inner_src_ip == inner_src
+                assert info.inner_dst_ip == inner_dst
+                assert info.inner_src_port == 1234
+                assert info.inner_dst_port == 80
+                assert info.inner_seq == 0x1122_3344
+            },
+            .None => assert false,
+        }
+        i += 1
+    }
+}
+
+test "parse_icmp_unreachable honors inner IP options" {
+    let inner_src = std.sys.Ipv4Addr.from_octets([10, 0, 0, 1])
+    let inner_dst = std.sys.Ipv4Addr.from_octets([10, 0, 0, 2])
+    let none: [u8; 0] = []
+    let tcp = packet_test_tcp(65000, 443, 0x0a0b_0c0d, 0, 5, TCP_FLAG_SYN, none, none)
+    let inner = packet_test_ipv4(inner_src, inner_dst, 6, 0, 6, tcp.view_of()[0..8])
+    assert inner.len() == 32
+    let pkt = packet_test_icmp(3, 3, inner.view_of())
+    let parsed = parse_icmp_unreachable(pkt.view_of())
+    match parsed {
+        .Some(info) => {
+            assert info.code == 3
+            assert info.inner_src_port == 65000
+            assert info.inner_dst_port == 443
+            assert info.inner_seq == 0x0a0b_0c0d
+        },
+        .None => assert false,
+    }
+}
+
+test "parse_icmp_unreachable rejects bad codes and types" {
+    let inner_src = std.sys.Ipv4Addr.from_octets([10, 0, 0, 1])
+    let inner_dst = std.sys.Ipv4Addr.from_octets([10, 0, 0, 2])
+    let none: [u8; 0] = []
+    let tcp = packet_test_tcp(1234, 80, 99, 0, 5, TCP_FLAG_SYN, none, none)
+    let inner = packet_test_ipv4(inner_src, inner_dst, 6, 0, 5, tcp.view_of()[0..8])
+
+    let bad_codes: [u8; 10] = [4, 5, 6, 7, 8, 11, 12, 14, 15, 255]
+    let i: u64 = 0
+    while i < bad_codes.len() {
+        let pkt = packet_test_icmp(3, bad_codes[i], inner.view_of())
+        assert parse_icmp_unreachable(pkt.view_of()) is .None
+        i += 1
+    }
+
+    let wrong_type = packet_test_icmp(5, 3, inner.view_of())
+    assert parse_icmp_unreachable(wrong_type.view_of()) is .None
+    let echo_request = packet_test_icmp(8, 0, inner.view_of())
+    assert parse_icmp_unreachable(echo_request.view_of()) is .None
+}
+
+test "parse_icmp_unreachable rejects truncated and malformed packets" {
+    let inner_src = std.sys.Ipv4Addr.from_octets([10, 0, 0, 1])
+    let inner_dst = std.sys.Ipv4Addr.from_octets([10, 0, 0, 2])
+    let none: [u8; 0] = []
+    let tcp = packet_test_tcp(1234, 80, 99, 0, 5, TCP_FLAG_SYN, none, none)
+    let inner = packet_test_ipv4(inner_src, inner_dst, 6, 0, 5, tcp.view_of()[0..8])
+    let good = packet_test_icmp(3, 3, inner.view_of())
+
+    // Truncated outer packet, outer header, and quote.
+    assert parse_icmp_unreachable(good.view_of()[0..55]) is .None
+    assert parse_icmp_unreachable(good.view_of()[0..20]) is .None
+    let short_quote = packet_test_icmp(3, 3, inner.view_of()[0..27])
+    assert parse_icmp_unreachable(short_quote.view_of()) is .None
+    let empty_quote = packet_test_icmp(3, 3, none)
+    assert parse_icmp_unreachable(empty_quote.view_of()) is .None
+
+    // Outer header anomalies.
+    let wrong_outer_proto = packet_test_ipv4(
+        std.sys.Ipv4Addr.from_octets([10, 0, 0, 2]),
+        std.sys.Ipv4Addr.from_octets([10, 0, 0, 1]),
+        6,
+        0,
+        5,
+        good.view_of()[20..56],
+    )
+    assert parse_icmp_unreachable(wrong_outer_proto.view_of()) is .None
+    let frag_outer = packet_test_ipv4(
+        std.sys.Ipv4Addr.from_octets([10, 0, 0, 2]),
+        std.sys.Ipv4Addr.from_octets([10, 0, 0, 1]),
+        1,
+        0x0001,
+        5,
+        good.view_of()[20..56],
+    )
+    assert parse_icmp_unreachable(frag_outer.view_of()) is .None
+    let bad_outer_total = packet_test_icmp(3, 3, inner.view_of())
+    bad_outer_total.put_u16_be(2, 27)
+    assert parse_icmp_unreachable(bad_outer_total.view_of()) is .None
+    let huge_outer_total = packet_test_icmp(3, 3, inner.view_of())
+    huge_outer_total.put_u16_be(2, 60000)
+    assert parse_icmp_unreachable(huge_outer_total.view_of()) is .None
+
+    // Inner quote anomalies: bad version, bad IHL, non-TCP, fragments.
+    let bad_inner_version: [u8; 28] = [
+        0x65, 0, 0, 28, 0, 0, 0x40, 0, 64, 6, 0, 0, 10, 0, 0, 1,
+        10, 0, 0, 2, 0x04, 0xd2, 0, 80, 0, 0, 0, 99,
+    ]
+    let pkt_bad_version = packet_test_icmp(3, 3, bad_inner_version)
+    assert parse_icmp_unreachable(pkt_bad_version.view_of()) is .None
+
+    let bad_inner_ihl = packet_test_ipv4(inner_src, inner_dst, 6, 0, 4, tcp.view_of()[0..8])
+    let pkt_bad_ihl = packet_test_icmp(3, 3, bad_inner_ihl.view_of())
+    assert parse_icmp_unreachable(pkt_bad_ihl.view_of()) is .None
+
+    let inner_ihl6_short_quote = packet_test_ipv4(inner_src, inner_dst, 6, 0, 6, tcp.view_of()[0..8])
+    let pkt_short_ihl6 = packet_test_icmp(3, 3, inner_ihl6_short_quote.view_of()[0..31])
+    assert parse_icmp_unreachable(pkt_short_ihl6.view_of()) is .None
+
+    let inner_udp = packet_test_ipv4(inner_src, inner_dst, 17, 0, 5, tcp.view_of()[0..8])
+    let pkt_inner_udp = packet_test_icmp(3, 3, inner_udp.view_of())
+    assert parse_icmp_unreachable(pkt_inner_udp.view_of()) is .None
+
+    let inner_frag = packet_test_ipv4(inner_src, inner_dst, 6, 0x2000, 5, tcp.view_of()[0..8])
+    let pkt_inner_frag = packet_test_icmp(3, 3, inner_frag.view_of())
+    assert parse_icmp_unreachable(pkt_inner_frag.view_of()) is .None
+}

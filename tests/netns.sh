@@ -5,6 +5,7 @@
 # Subcommands:
 #   smoke <bloodscan_bin>                         S1 (all closed), S2 (sparse open v4/v6),
 #                                                 S4/S5 (nftables DROP on 20001-20100, timeout 150 ms)
+#   syn-smoke <bloodscan_bin>                     IPv4 SYN fixture matrix (S1/S2/S4/S5)
 #   e2e <bloodscan_bin>                           E2E suite: human/JSON/NDJSON output & -o FILE tee,
 #                                                 SIGINT (130) & SIGTERM (143) across all formats,
 #                                                 --rate pacing, --quiet, TERM=dumb (PTY),
@@ -13,6 +14,12 @@
 #                                                 fails loudly when --require-veth, CI=true, or
 #                                                 REQUIRE_VETH=1 is set and veth fails; otherwise
 #                                                 prints a loud WARNING before loopback fallback.
+#   tun-smoke [--require-tun] <bloodscan_bin>     T1-tun S2 over a rootless TUN pair (ARPHRD_NONE)
+#                                                 bridged in userspace between a scanner netns and
+#                                                 a target child netns; fails loudly when
+#                                                 --require-tun, CI=true, or REQUIRE_TUN=1 is set
+#                                                 and TUN fails; otherwise prints a loud WARNING
+#                                                 before loopback fallback.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,6 +31,10 @@ VETH_PARENT="veth0"
 VETH_PEER="veth1"
 VETH_TARGET="10.77.0.2"
 VETH_PARENT_IP="10.77.0.1/24"
+TUN_PARENT="bstun0"
+TUN_PEER="bstun1"
+TUN_TARGET="10.88.0.2"
+TUN_PARENT_IP="10.88.0.1/24"
 
 S1_RANGE="19101-19120"
 S2_RANGE="19101-19120"
@@ -37,10 +48,16 @@ SIGNAL_DROP_RANGE="20001-20200"
 S5_PORTS="20001,20005,20011,20021"
 S5_OPENS="20001,20005,20011,20021"
 S5_FILTER_RANGE="20061-20080"
+HANDOFF_RANGE="19301-19310"
+HANDOFF_V4_PORTS="19301,19302,19303,19305"
+HANDOFF_V6_PORTS="19302,19308"
 
 FIXTURE_PIDS=()
 CHILD_PID=""
 VETH_CREATED=0
+TUN_BRIDGE_PID=""
+TUN_CHILD_PID=""
+TUN_CREATED=0
 TMPDIR_NET=""
 
 log() {
@@ -56,8 +73,10 @@ usage() {
   cat >&2 <<'EOF'
 Usage:
   tests/netns.sh smoke <bloodscan_bin>
+  tests/netns.sh syn-smoke <bloodscan_bin>
   tests/netns.sh e2e <bloodscan_bin>
   tests/netns.sh veth-smoke [--require-veth] <bloodscan_bin>
+  tests/netns.sh tun-smoke [--require-tun] <bloodscan_bin>
 EOF
 }
 
@@ -102,6 +121,7 @@ cleanup_resources() {
     FIXTURE_PIDS=()
   fi
   stop_veth || true
+  stop_tun || true
   if command -v nft >/dev/null 2>&1; then
     nft delete table inet "$NFT_TABLE" >/dev/null 2>&1 || true
   fi
@@ -374,6 +394,73 @@ run_s5() {
   verify_json "$out" "127.0.0.1|$S5_OPENS|76|20|0|100"
   stop_fixtures
   log "OK S5 mixed"
+}
+
+run_s1_syn() {
+  local bin="$1"
+  local out="$TMPDIR_NET/s1-syn.json"
+  local err="$TMPDIR_NET/s1-syn.err"
+  log "SYN S1 all-closed on 127.0.0.1 ($S1_RANGE, timeout 150 ms)"
+  run_bloodscan "$bin" "$out" "$err" 127.0.0.1 \
+    -p "$S1_RANGE" --mode syn --timeout 150 --json --no-banner --no-progress --no-nmap
+  verify_json "$out" "127.0.0.1||20|0|0|20"
+  log "OK SYN S1 all-closed"
+}
+
+run_s2_syn() {
+  local bin="$1"
+  local out="$TMPDIR_NET/s2-syn.json"
+  local err="$TMPDIR_NET/s2-syn.err"
+  log "SYN S2 sparse open on 127.0.0.1 (open: $S2_OPENS in $S2_RANGE)"
+  start_fixture 127.0.0.1 "$S2_PORTS" syn-v4
+  run_bloodscan "$bin" "$out" "$err" 127.0.0.1 \
+    -p "$S2_RANGE" --mode syn --timeout 150 --json --no-banner --no-progress --no-nmap
+  verify_json "$out" "127.0.0.1|$S2_OPENS|17|0|0|20"
+  stop_fixtures
+  log "OK SYN S2 sparse open"
+}
+
+run_s4_syn() {
+  local bin="$1"
+  local out="$TMPDIR_NET/s4-syn.json"
+  local err="$TMPDIR_NET/s4-syn.err"
+  log "SYN S4 all-filtered on 127.0.0.1 ($FILTER_RANGE via nftables DROP, timeout 150 ms)"
+  nft_input_chain
+  run_nft add rule inet "$NFT_TABLE" input tcp dport "$FILTER_RANGE" drop
+  run_bloodscan "$bin" "$out" "$err" 127.0.0.1 \
+    -p "$FILTER_RANGE" --mode syn --timeout 150 --json --no-banner --no-progress --no-nmap
+  verify_json "$out" "127.0.0.1||0|100|0|100"
+  log "OK SYN S4 all-filtered"
+}
+
+run_s5_syn() {
+  local bin="$1"
+  local out="$TMPDIR_NET/s5-syn.json"
+  local err="$TMPDIR_NET/s5-syn.err"
+  log "SYN S5 mixed on 127.0.0.1 ($FILTER_RANGE, open: $S5_OPENS, drop: $S5_FILTER_RANGE)"
+  nft_input_chain
+  run_nft add rule inet "$NFT_TABLE" input tcp dport "$S5_FILTER_RANGE" drop
+  start_fixture 127.0.0.1 "$S5_PORTS" s5-syn
+  run_bloodscan "$bin" "$out" "$err" 127.0.0.1 \
+    -p "$FILTER_RANGE" --mode syn --timeout 150 --json --no-banner --no-progress --no-nmap
+  verify_json "$out" "127.0.0.1|$S5_OPENS|76|20|0|100"
+  stop_fixtures
+  log "OK SYN S5 mixed"
+}
+
+syn_smoke_inner() {
+  local bin="$1"
+  [ -x "$bin" ] || die "bloodscan binary is not executable: $bin"
+  require_cmd ip
+  require_cmd nft
+  TMPDIR_NET="$(mktemp -d "${TMPDIR:-/tmp}/bloodscan-syn.XXXXXX")"
+  install_inner_trap
+  ip link set lo up || die "failed to bring loopback up in rootless netns"
+  run_s1_syn "$bin"
+  run_s2_syn "$bin"
+  run_s4_syn "$bin"
+  run_s5_syn "$bin"
+  log "SYN-SMOKE PASS (S1, S2, S4, S5)"
 }
 
 start_dense_fixture() {
@@ -986,6 +1073,302 @@ PY
   log "OK E2E excluded-target warning"
 }
 
+run_e2e_nmap_handoff() {
+  local bin="$1"
+  log "E2E Nmap handoff (fake nmap argv, IPv4/IPv6 ranges, passthrough, skips, missing/nonzero, -o tee)"
+  local fake="$SCRIPT_DIR/fake_nmap.sh"
+  [ -x "$fake" ] || die "fake nmap stub is not executable: $fake"
+  start_fixture 127.0.0.1 "$HANDOFF_V4_PORTS" handoff-v4
+  start_fixture ::1 "$HANDOFF_V6_PORTS" handoff-v6
+
+  python3 - "$bin" "$fake" "$HANDOFF_RANGE" "$TMPDIR_NET" <<'PY'
+import json
+import os
+import subprocess
+import sys
+
+bin_path, fake_nmap, port_range, tmpdir = sys.argv[1:5]
+
+
+def capture_records(path: str) -> list[list[str]]:
+    if not os.path.exists(path):
+        return []
+    with open(path, encoding="utf-8") as handle:
+        return [json.loads(line) for line in handle if line.strip()]
+
+
+def run_scan(
+    args: list[str],
+    capture: str,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    env["FAKE_NMAP_CAPTURE"] = capture
+    env["FAKE_NMAP_EXIT"] = "0"
+    if extra_env:
+        env.update(extra_env)
+    if os.path.exists(capture):
+        os.remove(capture)
+    return subprocess.run(
+        [bin_path, *args],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+
+
+# 1. Human mode runs fake nmap per host in target order, with -Pn/-6,
+#    compressed ranges, and verbatim passthrough args; -o FILE has only
+#    discovery results (never nmap output).
+main_cap = os.path.join(tmpdir, "handoff-main.capture")
+main_tee = os.path.join(tmpdir, "handoff-main.tee")
+h = run_scan(
+    [
+        "127.0.0.1",
+        "::1",
+        "-p",
+        port_range,
+        "--mode",
+        "connect",
+        "--timeout",
+        "150",
+        "--no-banner",
+        "--no-progress",
+        "--nmap-path",
+        fake_nmap,
+        "-o",
+        main_tee,
+        "--",
+        "-sV",
+        "--script",
+        "banner",
+        "--",
+        "literal arg",
+    ],
+    main_cap,
+)
+assert h.returncode == 0, f"human handoff rc={h.returncode} stderr={h.stderr!r}"
+expected_calls = [
+    [
+        "-Pn",
+        "-p",
+        "19301-19303,19305",
+        "127.0.0.1",
+        "-sV",
+        "--script",
+        "banner",
+        "--",
+        "literal arg",
+    ],
+    [
+        "-Pn",
+        "-6",
+        "-p",
+        "19302,19308",
+        "::1",
+        "-sV",
+        "--script",
+        "banner",
+        "--",
+        "literal arg",
+    ],
+]
+calls = capture_records(main_cap)
+assert calls == expected_calls, f"nmap argv mismatch:\n got={calls!r}\nwant={expected_calls!r}"
+assert "fake-nmap stdout: -Pn -p 19301-19303,19305 127.0.0.1" in h.stdout, h.stdout
+assert "fake-nmap stdout: -Pn -6 -p 19302,19308 ::1" in h.stdout, h.stdout
+assert "fake-nmap stderr: -Pn -p 19301-19303,19305 127.0.0.1" in h.stderr, h.stderr
+assert "nmap_missing" not in h.stderr and "nmap_failed" not in h.stderr, h.stderr
+assert "Open 127.0.0.1:19301" in h.stdout, h.stdout
+assert "Open [::1]:19308" in h.stdout, h.stdout
+
+with open(main_tee, "rb") as handle:
+    tee_bytes = handle.read()
+tee_text = tee_bytes.decode("utf-8")
+assert b"\x1b" not in tee_bytes, "tee file contains ANSI escapes"
+assert "fake-nmap" not in tee_text, f"nmap output leaked into -o FILE: {tee_text!r}"
+human_lines = [
+    line
+    for line in h.stdout.splitlines(keepends=True)
+    if line.startswith("Open ") or line.startswith("# ")
+]
+assert "".join(human_lines) == tee_text, "tee file differs from discovery stdout lines"
+
+# 2. Structured modes, --no-nmap, and --quiet never spawn nmap.
+for label, flags in [
+    ("json", ["--json"]),
+    ("ndjson", ["--ndjson"]),
+    ("no-nmap", ["--no-nmap"]),
+    ("quiet", ["--quiet"]),
+]:
+    cap = os.path.join(tmpdir, f"handoff-skip-{label}.capture")
+    r = run_scan(
+        [
+            "127.0.0.1",
+            "-p",
+            port_range,
+            "--mode",
+            "connect",
+            "--timeout",
+            "150",
+            "--no-banner",
+            "--no-progress",
+            "--nmap-path",
+            fake_nmap,
+            *flags,
+        ],
+        cap,
+    )
+    assert r.returncode == 0, f"{label}: rc={r.returncode} stderr={r.stderr!r}"
+    assert not os.path.exists(cap), f"{label}: nmap was spawned"
+    assert "fake-nmap" not in r.stdout and "fake-nmap" not in r.stderr, (
+        f"{label}: nmap output present stdout={r.stdout!r} stderr={r.stderr!r}"
+    )
+    if label == "json":
+        doc = json.loads(r.stdout)
+        assert doc["hosts"][0]["open_ports"] == [19301, 19302, 19303, 19305], doc
+    elif label == "ndjson":
+        events = [json.loads(line) for line in r.stdout.splitlines() if line.strip()]
+        opens = {e["port"] for e in events if e.get("type") == "open_port"}
+        assert opens == {19301, 19302, 19303, 19305}, opens
+    elif label == "no-nmap":
+        assert "Open 127.0.0.1:19301" in r.stdout, r.stdout
+        assert "# 127.0.0.1:" in r.stdout, r.stdout
+    else:
+        assert r.stderr == "", f"--quiet stderr not empty: {r.stderr!r}"
+        assert "Open 127.0.0.1:19301" in r.stdout, r.stdout
+
+# 3. Hosts with zero open ports are skipped; no zero_open_ports warning when
+#    another host has open ports. Port 19308 is open only on ::1 here.
+skip_cap = os.path.join(tmpdir, "handoff-skips-zero-host.capture")
+s = run_scan(
+    [
+        "127.0.0.1",
+        "::1",
+        "-p",
+        "19308",
+        "--mode",
+        "connect",
+        "--timeout",
+        "150",
+        "--no-banner",
+        "--no-progress",
+        "--nmap-path",
+        fake_nmap,
+    ],
+    skip_cap,
+)
+assert s.returncode == 0, f"skip-zero-host: rc={s.returncode} stderr={s.stderr!r}"
+assert capture_records(skip_cap) == [["-Pn", "-6", "-p", "19308", "::1"]], capture_records(skip_cap)
+assert "zero_open_ports" not in s.stderr, s.stderr
+assert "Open [::1]:19308" in s.stdout and "Open 127.0.0.1:" not in s.stdout, s.stdout
+
+# 4. Missing nmap binary warns nmap_missing, still prints results, exits 0.
+missing_cap = os.path.join(tmpdir, "handoff-missing.capture")
+missing = run_scan(
+    [
+        "127.0.0.1",
+        "-p",
+        "19301",
+        "--mode",
+        "connect",
+        "--timeout",
+        "150",
+        "--no-banner",
+        "--no-progress",
+        "--nmap-path",
+        os.path.join(tmpdir, "no-such-nmap-binary"),
+    ],
+    missing_cap,
+)
+assert missing.returncode == 0, f"missing nmap rc={missing.returncode} stderr={missing.stderr!r}"
+assert "Open 127.0.0.1:19301" in missing.stdout, missing.stdout
+assert "# 127.0.0.1:" in missing.stdout, missing.stdout
+assert "nmap_missing" in missing.stderr, missing.stderr
+assert not os.path.exists(missing_cap), "missing nmap unexpectedly ran capture stub"
+
+# 5. Non-zero nmap exit reports nmap_failed and exits 1.
+fail_cap = os.path.join(tmpdir, "handoff-nonzero.capture")
+failed = run_scan(
+    [
+        "127.0.0.1",
+        "-p",
+        "19301",
+        "--mode",
+        "connect",
+        "--timeout",
+        "150",
+        "--no-banner",
+        "--no-progress",
+        "--nmap-path",
+        fake_nmap,
+    ],
+    fail_cap,
+    extra_env={"FAKE_NMAP_EXIT": "7"},
+)
+assert failed.returncode == 1, f"nonzero nmap rc={failed.returncode} stderr={failed.stderr!r}"
+assert "nmap_failed" in failed.stderr and "7" in failed.stderr, failed.stderr
+assert "Open 127.0.0.1:19301" in failed.stdout, failed.stdout
+assert "fake-nmap stdout:" in failed.stdout, failed.stdout
+assert "fake-nmap stderr:" in failed.stderr, failed.stderr
+assert len(capture_records(fail_cap)) == 1, capture_records(fail_cap)
+
+# 6. All hosts with zero open ports warn zero_open_ports and skip nmap.
+zero_cap = os.path.join(tmpdir, "handoff-zero.capture")
+zero = run_scan(
+    [
+        "127.0.0.1",
+        "-p",
+        "19311-19315",
+        "--mode",
+        "connect",
+        "--timeout",
+        "150",
+        "--no-banner",
+        "--no-progress",
+        "--nmap-path",
+        fake_nmap,
+    ],
+    zero_cap,
+)
+assert zero.returncode == 0, f"zero-open rc={zero.returncode} stderr={zero.stderr!r}"
+assert "zero_open_ports" in zero.stderr, zero.stderr
+assert "Open " not in zero.stdout, zero.stdout
+assert "# 127.0.0.1: 0 open, 5 closed, 0 filtered, 0 unknown" in zero.stdout, zero.stdout
+assert not os.path.exists(zero_cap), "zero-open scan unexpectedly spawned nmap"
+
+# 7. Default nmap path resolves `nmap` from PATH.
+nmap_bin_dir = os.path.join(tmpdir, "nmap-bin")
+os.makedirs(nmap_bin_dir, exist_ok=True)
+nmap_link = os.path.join(nmap_bin_dir, "nmap")
+if os.path.lexists(nmap_link):
+    os.remove(nmap_link)
+os.symlink(fake_nmap, nmap_link)
+path_cap = os.path.join(tmpdir, "handoff-path.capture")
+by_path = run_scan(
+    [
+        "127.0.0.1",
+        "-p",
+        "19301",
+        "--mode",
+        "connect",
+        "--timeout",
+        "150",
+        "--no-banner",
+        "--no-progress",
+    ],
+    path_cap,
+    extra_env={"PATH": nmap_bin_dir + os.pathsep + os.environ.get("PATH", "")},
+)
+assert by_path.returncode == 0, f"PATH nmap rc={by_path.returncode} stderr={by_path.stderr!r}"
+assert capture_records(path_cap) == [["-Pn", "-p", "19301", "127.0.0.1"]], capture_records(path_cap)
+PY
+
+  stop_fixtures
+  log "OK E2E Nmap handoff"
+}
+
 e2e_inner() {
   local bin="$1"
   [ -x "$bin" ] || die "bloodscan binary is not executable: $bin"
@@ -1000,7 +1383,8 @@ e2e_inner() {
   run_e2e_rate_pacing "$bin"
   run_e2e_quiet_and_term_dumb "$bin"
   run_e2e_excluded_target_warning "$bin"
-  log "E2E PASS (formats, -o tee, S3 dense, SIGINT/SIGTERM, --rate, --quiet, TERM=dumb, excluded-target)"
+  run_e2e_nmap_handoff "$bin"
+  log "E2E PASS (formats, -o tee, S3 dense, SIGINT/SIGTERM, --rate, --quiet, TERM=dumb, excluded-target, nmap handoff)"
 }
 
 smoke_inner() {
@@ -1120,8 +1504,244 @@ veth_inner() {
   run_bloodscan "$bin" "$out" "$err" "$VETH_TARGET" \
     -p "$S2_RANGE" --mode connect --timeout 150 --json --no-banner --no-progress --no-nmap
   verify_json "$out" "$VETH_TARGET|$S2_OPENS|17|0|0|20"
-  log "OK T1 veth S2"
+  log "OK T1 veth S2 (connect)"
+  local syn_out="$TMPDIR_NET/veth-s2-syn.json"
+  local syn_err="$TMPDIR_NET/veth-s2-syn.err"
+  log "T1 veth S2 sparse open --mode syn (target $VETH_TARGET)"
+  run_bloodscan "$bin" "$syn_out" "$syn_err" "$VETH_TARGET" \
+    -p "$S2_RANGE" --mode syn --timeout 150 --json --no-banner --no-progress --no-nmap
+  verify_json "$syn_out" "$VETH_TARGET|$S2_OPENS|17|0|0|20"
+  log "OK T1 veth S2 (syn)"
   log "VETH-SMOKE PASS"
+}
+
+stop_tun() {
+  if [ -n "$TUN_CHILD_PID" ]; then
+    kill -TERM "$TUN_CHILD_PID" 2>/dev/null || true
+    wait "$TUN_CHILD_PID" 2>/dev/null || true
+    TUN_CHILD_PID=""
+  fi
+  if [ -n "$TUN_BRIDGE_PID" ]; then
+    kill -TERM "$TUN_BRIDGE_PID" 2>/dev/null || true
+    wait "$TUN_BRIDGE_PID" 2>/dev/null || true
+    TUN_BRIDGE_PID=""
+  fi
+  if [ "$TUN_CREATED" -eq 1 ]; then
+    if command -v ip >/dev/null 2>&1; then
+      ip link del "$TUN_PARENT" >/dev/null 2>&1 || true
+      ip link del "$TUN_PEER" >/dev/null 2>&1 || true
+    fi
+    TUN_CREATED=0
+  fi
+}
+
+tun_child() {
+  local entered="$1"
+  local ready="$2"
+  local fixture="$3"
+  local ports="$4"
+  local target="$5"
+  printf 'entered\n' >"$entered"
+  require_cmd ip
+  ip link set lo up >/dev/null 2>&1 || true
+  local i=0
+  while ! ip link show "$TUN_PEER" >/dev/null 2>&1; do
+    i=$((i + 1))
+    if [ "$i" -ge 200 ]; then
+      die "TUN peer $TUN_PEER did not appear in target netns"
+    fi
+    sleep 0.05
+  done
+  if ! ip -d link show dev "$TUN_PEER" 2>/dev/null | grep -q 'link/none'; then
+    die "TUN peer $TUN_PEER is not ARPHRD_NONE (expected link/none)"
+  fi
+  ip addr add "$target/24" dev "$TUN_PEER" || die "failed to assign $target/24 to $TUN_PEER"
+  ip link set "$TUN_PEER" up || die "failed to bring $TUN_PEER up"
+  exec python3 "$fixture" --bind "$target" --ports "$ports" --ready-file "$ready"
+}
+
+tun_fallback_or_die() {
+  local bin="$1"
+  local require_tun="$2"
+  local detail="$3"
+  if [ "$require_tun" -eq 1 ]; then
+    die "TUN required (--require-tun / CI=true / REQUIRE_TUN=1) but unavailable: $detail"
+  fi
+  printf '[netns] WARNING: TUN unavailable, falling back to loopback (%s)\n' "$detail" >&2
+  run_s2_loopback "$bin"
+  log "TUN-SMOKE PASS (WARNING: fallback loopback S2)"
+  return 0
+}
+
+tun_inner() {
+  local bin="$1"
+  local require_tun="${2:-0}"
+  local reason=""
+  [ -x "$bin" ] || die "bloodscan binary is not executable: $bin"
+  require_cmd ip
+  require_cmd python3
+  TMPDIR_NET="$(mktemp -d "${TMPDIR:-/tmp}/bloodscan-tun.XXXXXX")"
+  install_inner_trap
+  ip link set lo up || die "failed to bring loopback up in rootless netns"
+
+  if [ ! -c /dev/net/tun ]; then
+    tun_fallback_or_die "$bin" "$require_tun" "/dev/net/tun is missing or not a character device"
+    return $?
+  fi
+
+  log "T1-tun setting up TUN pair ($TUN_PARENT <-> $TUN_PEER, target $TUN_TARGET ARPHRD_NONE)"
+  if ! ip tuntap add dev "$TUN_PARENT" mode tun 2>"$TMPDIR_NET/tun-add-parent.err"; then
+    reason="$(cat "$TMPDIR_NET/tun-add-parent.err" 2>/dev/null || true)"
+    tun_fallback_or_die "$bin" "$require_tun" "/dev/net/tun or ip tuntap unavailable in rootless userns (ip tuntap add $TUN_PARENT failed: ${reason:-unknown error})"
+    return $?
+  fi
+  TUN_CREATED=1
+  if ! ip tuntap add dev "$TUN_PEER" mode tun 2>"$TMPDIR_NET/tun-add-peer.err"; then
+    reason="$(cat "$TMPDIR_NET/tun-add-peer.err" 2>/dev/null || true)"
+    stop_tun
+    tun_fallback_or_die "$bin" "$require_tun" "ip tuntap add $TUN_PEER failed: ${reason:-unknown error}"
+    return $?
+  fi
+
+  python3 - "$TMPDIR_NET/tun-bridge-ready" "$TUN_PARENT" "$TUN_PEER" >/dev/null 2>"$TMPDIR_NET/tun-bridge.err" <<'PYBRIDGE' &
+import fcntl
+import os
+import select
+import struct
+import sys
+
+TUNSETIFF = 0x400454CA
+IFF_TUN = 0x0001
+IFF_NO_PI = 0x1000
+
+ready_path, parent_name, peer_name = sys.argv[1:4]
+
+
+def attach(name: str) -> int:
+    fd = os.open("/dev/net/tun", os.O_RDWR)
+    try:
+        ifr = struct.pack("16sH", name.encode("ascii"), IFF_TUN | IFF_NO_PI)
+        fcntl.ioctl(fd, TUNSETIFF, ifr)
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
+parent_fd = attach(parent_name)
+peer_fd = attach(peer_name)
+tmp_path = f"{ready_path}.{os.getpid()}.tmp"
+with open(tmp_path, "w", encoding="utf-8") as handle:
+    handle.write("ready\n")
+os.replace(tmp_path, ready_path)
+
+peer_of = {parent_fd: peer_fd, peer_fd: parent_fd}
+while True:
+    readable, _, _ = select.select([parent_fd, peer_fd], [], [])
+    for fd in readable:
+        try:
+            packet = os.read(fd, 65536)
+        except OSError:
+            continue
+        if not packet:
+            continue
+        try:
+            os.write(peer_of[fd], packet)
+        except OSError:
+            continue
+PYBRIDGE
+  TUN_BRIDGE_PID=$!
+
+  if ! wait_for_file "$TMPDIR_NET/tun-bridge-ready" "$TUN_BRIDGE_PID" 100; then
+    reason="$(cat "$TMPDIR_NET/tun-bridge.err" 2>/dev/null || true)"
+    stop_tun
+    tun_fallback_or_die "$bin" "$require_tun" "TUN bridge failed to attach: ${reason:-bridge did not become ready}"
+    return $?
+  fi
+
+  unshare --net bash "$SCRIPT_PATH" __tun_child \
+    "$TMPDIR_NET/tun-entered" "$TMPDIR_NET/ready.json" "$FIXTURE_SERVER" \
+    "$S2_PORTS" "$TUN_TARGET" >/dev/null 2>"$TMPDIR_NET/tun-child.err" &
+  TUN_CHILD_PID=$!
+
+  if ! wait_for_file "$TMPDIR_NET/tun-entered" "$TUN_CHILD_PID" 100; then
+    reason="$(cat "$TMPDIR_NET/tun-child.err" 2>/dev/null || true)"
+    stop_tun
+    tun_fallback_or_die "$bin" "$require_tun" "${reason:-nested unshare --net failed}"
+    return $?
+  fi
+
+  if ! ip link set "$TUN_PEER" netns "$TUN_CHILD_PID" 2>"$TMPDIR_NET/tun-move.err"; then
+    reason="$(cat "$TMPDIR_NET/tun-move.err" 2>/dev/null || true)"
+    stop_tun
+    tun_fallback_or_die "$bin" "$require_tun" "${reason:-moving TUN peer into child netns failed}"
+    return $?
+  fi
+
+  ip addr add "$TUN_PARENT_IP" dev "$TUN_PARENT" || die "failed to assign $TUN_PARENT_IP to $TUN_PARENT"
+  ip link set "$TUN_PARENT" up || die "failed to bring $TUN_PARENT up"
+
+  if ! wait_for_file "$TMPDIR_NET/ready.json" "$TUN_CHILD_PID" 100; then
+    cat "$TMPDIR_NET/tun-child.err" >&2 || true
+    die "fixture_server in TUN target netns did not become ready"
+  fi
+
+  local out="$TMPDIR_NET/tun-s2.json"
+  local err="$TMPDIR_NET/tun-s2.err"
+  log "T1-tun S2 sparse open over TUN (target $TUN_TARGET, open: $S2_OPENS in $S2_RANGE)"
+  run_bloodscan "$bin" "$out" "$err" "$TUN_TARGET" \
+    -p "$S2_RANGE" --mode connect --timeout 150 --json --no-banner --no-progress --no-nmap
+  verify_json "$out" "$TUN_TARGET|$S2_OPENS|17|0|0|20"
+  log "OK T1-tun S2 (connect)"
+  local syn_out="$TMPDIR_NET/tun-s2-syn.json"
+  local syn_err="$TMPDIR_NET/tun-s2-syn.err"
+  log "T1-tun S2 sparse open --mode syn (target $TUN_TARGET)"
+  run_bloodscan "$bin" "$syn_out" "$syn_err" "$TUN_TARGET" \
+    -p "$S2_RANGE" --mode syn --timeout 150 --json --no-banner --no-progress --no-nmap
+  verify_json "$syn_out" "$TUN_TARGET|$S2_OPENS|17|0|0|20"
+  log "OK T1-tun S2 (syn)"
+  log "TUN-SMOKE PASS"
+}
+
+cmd_tun_smoke() {
+  local require_tun=0
+  if [ "${CI:-}" = "true" ] || [ "${CI:-}" = "1" ] || [ "${REQUIRE_TUN:-}" = "1" ] || [ "${REQUIRE_TUN:-}" = "true" ]; then
+    require_tun=1
+  fi
+  local bin_arg=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --require-tun)
+        require_tun=1
+        ;;
+      -*)
+        die "unknown option for tun-smoke: $1 (usage: $0 tun-smoke [--require-tun] <bloodscan_bin>)"
+        ;;
+      *)
+        if [ -n "$bin_arg" ]; then
+          die "usage: $0 tun-smoke [--require-tun] <bloodscan_bin>"
+        fi
+        bin_arg="$1"
+        ;;
+    esac
+    shift
+  done
+  [ -n "$bin_arg" ] || die "usage: $0 tun-smoke [--require-tun] <bloodscan_bin>"
+  local bin
+  bin="$(resolve_bin "$bin_arg")"
+  preflight_rootless
+  require_cmd ip
+  unshare --user --map-root-user --net bash "$SCRIPT_PATH" __tun_inner "$bin" "$require_tun"
+}
+
+cmd_syn_smoke() {
+  [ "$#" -eq 1 ] || die "usage: $0 syn-smoke <bloodscan_bin>"
+  local bin
+  bin="$(resolve_bin "$1")"
+  preflight_rootless
+  require_cmd ip
+  require_cmd nft
+  unshare --user --map-root-user --net bash "$SCRIPT_PATH" __syn_smoke_inner "$bin"
 }
 
 cmd_smoke() {
@@ -1182,6 +1802,10 @@ main() {
       shift
       cmd_smoke "$@"
       ;;
+    syn-smoke)
+      shift
+      cmd_syn_smoke "$@"
+      ;;
     e2e)
       shift
       cmd_e2e "$@"
@@ -1190,10 +1814,19 @@ main() {
       shift
       cmd_veth_smoke "$@"
       ;;
+    tun-smoke)
+      shift
+      cmd_tun_smoke "$@"
+      ;;
     __smoke_inner)
       shift
       [ "$#" -eq 1 ] || die "__smoke_inner expects <bloodscan_bin>"
       smoke_inner "$1"
+      ;;
+    __syn_smoke_inner)
+      shift
+      [ "$#" -eq 1 ] || die "__syn_smoke_inner expects <bloodscan_bin>"
+      syn_smoke_inner "$1"
       ;;
     __e2e_inner)
       shift
@@ -1209,6 +1842,16 @@ main() {
       shift
       [ "$#" -eq 5 ] || die "__veth_child expects 5 arguments"
       veth_child "$@"
+      ;;
+    __tun_inner)
+      shift
+      [ "$#" -eq 2 ] || die "__tun_inner expects <bloodscan_bin> <require_tun>"
+      tun_inner "$1" "$2"
+      ;;
+    __tun_child)
+      shift
+      [ "$#" -eq 5 ] || die "__tun_child expects 5 arguments"
+      tun_child "$@"
       ;;
     *)
       usage

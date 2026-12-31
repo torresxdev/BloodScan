@@ -1,0 +1,1377 @@
+namespace bloodscan.scan
+
+// Stateless IPv4 raw-L3 SYN engine.
+//
+// Wire contract: `run_syn` has the same event/outcome interface as
+// `run_connect` so callers can switch engines uniformly.
+//
+// Explicit service footprint (no `Host` bundle required by this function):
+// - `bloodscan.net.RawSockSys`: raw L3 socket primitives from `csrc/raw_sock.c`
+// - `std.sys.Poll`: raw socket and signal readiness plus `TimerHeap` timers
+// - `std.sys.Clock`: monotonic timeouts, retry deadlines, and progress pacing
+// - `std.sys.Random`: per-scan SipHash key and randomized source-port block
+// - `std.sys.Fs`: optional `/proc` reads for the ephemeral range and listening
+//   ports (falls back cleanly when `/proc` is unavailable)
+
+const SYN_PROGRESS_INTERVAL_NS: u64 = 250_000_000u64
+const SYN_SIGNAL_TOKEN_RAW: u64 = std.u64.MAX - 2u64
+const SYN_RX_TCP_TOKEN_RAW: u64 = 1u64
+const SYN_RX_ICMP_TOKEN_RAW: u64 = 2u64
+const SYN_MAX_TRIES: u8 = 8u8
+const SYN_MAX_CONCURRENCY: u64 = 65536u64
+const SYN_DEFAULT_EPHEMERAL_LO: u64 = 32768u64
+const SYN_DEFAULT_EPHEMERAL_HI: u64 = 60999u64
+const SYN_RAW_RETRY_PAUSE_NS: u64 = 1_000_000u64
+
+/// Result of classifying one packet against the active SYN probe set.
+@derive(Copy, Eq)
+priv enum SynReplyDecision {
+    Open,
+    Closed,
+    Filtered,
+    Ignore,
+}
+
+/// Result of classifying one raw transmit error.
+@derive(Copy, Eq)
+priv enum SynSendAction {
+    Retry,
+    Backpressure,
+    Filtered,
+    Fatal,
+}
+
+priv fn syn_zero_counts() -> HostCounts {
+    HostCounts {
+        scanned: 0,
+        open: 0,
+        closed: 0,
+        filtered: 0,
+        unknown: 0,
+    }
+}
+
+priv fn syn_elapsed_ms(now_ns: u64, start_ns: u64) -> u64 {
+    if now_ns >= start_ns {
+        (now_ns - start_ns) / 1_000_000u64
+    } else {
+        0
+    }
+}
+
+priv fn syn_probe_key(host_idx: u64, port: u16) -> u64 {
+    std.u64.saturating_mul(host_idx, 65536u64) + port.to_u64()
+}
+
+priv fn parse_hex_u16(s: str) -> Option<u16> {
+    let t = s.trim()
+    if t.is_empty() || t.len() > 4u64 {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        let nibble: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 'a' + 10).to_u64()
+        } else if c >= 'A' && c <= 'F' {
+            (c - 'A' + 10).to_u64()
+        } else {
+            return .None
+        }
+        value = (value << 4) | nibble
+    }
+    .Some(value.to_u16())
+}
+
+/// Extracts LISTEN (`0A`) local ports from `/proc/net/tcp` or
+/// `/proc/net/tcp6` text. Malformed lines are skipped.
+priv fn parse_listening_ports(text: str) -> Vec<u16> {
+    let ports = Vec.new<u16>()
+    for line in text.lines() {
+        let cols = std.text.split_whitespace(line)
+        if cols.len() >= 4u64 && cols[3] == "0A" {
+            let parts = cols[1].split(":")
+            if parts.len() == 2u64 {
+                if parse_hex_u16(parts[1]) is .Some(port) {
+                    ports.push(port)
+                }
+            }
+        }
+    }
+    ports
+}
+
+priv fn parse_ephemeral_bounds_text(text: str) -> (u64, u64) {
+    let cols = std.text.split_whitespace(text)
+    if cols.len() != 2u64 {
+        return (SYN_DEFAULT_EPHEMERAL_LO, SYN_DEFAULT_EPHEMERAL_HI)
+    }
+    let lo = std.num.parse_u64(cols[0]) ?? 0u64
+    let hi = std.num.parse_u64(cols[1]) ?? 0u64
+    if lo < 1u64 || lo > hi || hi > 65535u64 {
+        return (SYN_DEFAULT_EPHEMERAL_LO, SYN_DEFAULT_EPHEMERAL_HI)
+    }
+    (lo, hi)
+}
+
+priv fn read_ephemeral_bounds() -> (u64, u64) needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/sys/net/ipv4/ip_local_port_range") ?? ""
+    parse_ephemeral_bounds_text(text)
+}
+
+priv fn collect_busy_ports() -> Vec<u16> needs { std.sys.Fs } {
+    let busy = Vec.new<u16>()
+    let tcp = std.sys.Fs.read_text("/proc/net/tcp") ?? ""
+    let tcp_ports = parse_listening_ports(tcp)
+    for port in tcp_ports {
+        busy.push(port)
+    }
+    let tcp6 = std.sys.Fs.read_text("/proc/net/tcp6") ?? ""
+    let tcp6_ports = parse_listening_ports(tcp6)
+    for port in tcp6_ports {
+        busy.push(port)
+    }
+    busy
+}
+
+priv fn port_block_free(base: u64, tries: u64, busy: [u16]) -> bool {
+    let k: u64 = 0
+    while k < tries {
+        let candidate = base + k
+        if candidate > 65535u64 {
+            return false
+        }
+        let j: u64 = 0
+        while j < busy.len() {
+            if busy[j].to_u64() == candidate {
+                return false
+            }
+            j += 1
+        }
+        k += 1
+    }
+    true
+}
+
+priv fn choose_port_in_range(
+    lo: u64,
+    hi: u64,
+    tries: u64,
+    busy: [u16],
+    random_bits: u64,
+) -> Option<u16> {
+    if lo > hi {
+        return .None
+    }
+    let count = hi - lo + 1u64
+    let start_off = random_bits % count
+    let i: u64 = 0
+    while i < count {
+        let base = lo + ((start_off + i) % count)
+        if port_block_free(base, tries, busy) {
+            return .Some(base.to_u16())
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Chooses a randomized source-port block `base..=base+tries-1` outside the
+/// kernel ephemeral range, above 1023, within u16 bounds, and free of known
+/// listening ports. The high range above the ephemeral range is preferred.
+priv fn choose_port_block_base(
+    tries: u8,
+    eph_lo: u64,
+    eph_hi: u64,
+    busy: [u16],
+    random_bits: u64,
+) -> Option<u16> {
+    if tries > SYN_MAX_TRIES {
+        return .None
+    }
+    let t = if tries < 1u8 { 1u64 } else { tries.to_u64() }
+    if t > 64512u64 {
+        return .None
+    }
+    let max_base = 65536u64 - t
+
+    let high_lo = if eph_hi >= 65535u64 {
+        65536u64
+    } else if eph_hi < 1023u64 {
+        1024u64
+    } else {
+        eph_hi + 1u64
+    }
+    if high_lo <= max_base {
+        match choose_port_in_range(high_lo, max_base, t, busy, random_bits) {
+            .Some(base) => return .Some(base),
+            .None => (),
+        }
+    }
+
+    let low_hi_candidate = if eph_lo >= t { eph_lo - t } else { 0u64 }
+    let low_hi = if low_hi_candidate < max_base {
+        low_hi_candidate
+    } else {
+        max_base
+    }
+    if 1024u64 <= low_hi {
+        match choose_port_in_range(1024u64, low_hi, t, busy, random_bits) {
+            .Some(base) => return .Some(base),
+            .None => (),
+        }
+    }
+    .None
+}
+
+priv fn random_u64_from_bytes(bytes: [u8]) -> u64 {
+    let limit = if bytes.len() < 8u64 { bytes.len() } else { 8u64 }
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < limit {
+        value |= bytes[i].to_u64() << (i * 8u64)
+        i += 1
+    }
+    value
+}
+
+priv fn probe_attempt_for_source_port(base: u16, tries: u8, src_port: u16) -> Option<u8> {
+    if src_port < base {
+        return .None
+    }
+    let offset = src_port.to_u64() - base.to_u64()
+    if offset >= tries.to_u64() {
+        return .None
+    }
+    .Some(offset.to_u8())
+}
+
+/// Validates a TCP reply against the stateless cookie for the active probe.
+/// Replies failing port-block, flag, or cookie validation return `.Ignore`.
+priv fn classify_tcp_reply(
+    sip_key: std.crypto.SipKey,
+    local_ip: std.sys.Ipv4Addr,
+    target_ip: std.sys.Ipv4Addr,
+    base: u16,
+    tries: u8,
+    reply: bloodscan.net.ParsedTcpReply,
+) -> SynReplyDecision {
+    if reply.src_ip != target_ip || reply.dst_ip != local_ip {
+        return .Ignore
+    }
+    if probe_attempt_for_source_port(base, tries, reply.dst_port) is .None {
+        return .Ignore
+    }
+    let is_rst = (reply.flags & bloodscan.net.TCP_FLAG_RST) != 0u8
+    let is_syn_ack = (reply.flags & bloodscan.net.TCP_FLAG_SYN) != 0u8
+        && (reply.flags & bloodscan.net.TCP_FLAG_ACK) != 0u8
+        && !is_rst
+    if !is_rst && !is_syn_ack {
+        return .Ignore
+    }
+    if !bloodscan.net.reply_ack_valid(
+        sip_key,
+        local_ip,
+        reply.dst_port,
+        reply.src_ip,
+        reply.src_port,
+        reply.ack,
+    ) {
+        return .Ignore
+    }
+    if is_rst {
+        SynReplyDecision.Closed
+    } else {
+        SynReplyDecision.Open
+    }
+}
+
+/// Validates an ICMP destination-unreachable quote against the stateless
+/// cookie and the quoted probe tuple.
+priv fn classify_icmp_reply(
+    sip_key: std.crypto.SipKey,
+    local_ip: std.sys.Ipv4Addr,
+    target_ip: std.sys.Ipv4Addr,
+    base: u16,
+    tries: u8,
+    info: bloodscan.net.IcmpUnreachable,
+) -> SynReplyDecision {
+    if info.inner_src_ip != local_ip || info.inner_dst_ip != target_ip {
+        return .Ignore
+    }
+    if probe_attempt_for_source_port(base, tries, info.inner_src_port) is .None {
+        return .Ignore
+    }
+    if bloodscan.net.icmp_seq_valid(
+        sip_key,
+        local_ip,
+        info.inner_src_port,
+        info.inner_dst_ip,
+        info.inner_dst_port,
+        info.inner_seq,
+    ) {
+        SynReplyDecision.Filtered
+    } else {
+        .Ignore
+    }
+}
+
+priv fn classify_send_errno(code: i32) -> SynSendAction {
+    if code == std.os.EINTR {
+        return SynSendAction.Retry
+    }
+    if code == std.os.EAGAIN || code == std.os.ENOBUFS || code == std.os.ENOMEM {
+        return SynSendAction.Backpressure
+    }
+    if code == std.os.ENETUNREACH || code == std.os.EHOSTUNREACH {
+        return SynSendAction.Filtered
+    }
+    SynSendAction.Fatal
+}
+
+priv fn close_raw_quiet(fd: i32) needs { bloodscan.net.RawSockSys } {
+    if fd >= 0i32 {
+        let _ = (try bloodscan.net.close(fd)).is_ok()
+    }
+}
+
+priv fn close_raw_fds(tx_fd: i32, rx_tcp_fd: i32, rx_icmp_fd: i32)
+    needs { bloodscan.net.RawSockSys }
+{
+    close_raw_quiet(tx_fd)
+    close_raw_quiet(rx_tcp_fd)
+    close_raw_quiet(rx_icmp_fd)
+}
+
+priv fn syn_close_poll_quiet(mut poll: std.sys.Poller) needs { std.sys.Poll } {
+    let _ = (try std.sys.Poll.close(mut poll)).is_ok()
+}
+
+priv fn cleanup_syn_resources(
+    mut poll: std.sys.Poller,
+    tx_fd: i32,
+    rx_tcp_fd: i32,
+    rx_icmp_fd: i32,
+) needs { bloodscan.net.RawSockSys, std.sys.Poll } {
+    syn_close_poll_quiet(mut poll)
+    close_raw_fds(tx_fd, rx_tcp_fd, rx_icmp_fd)
+}
+
+priv fn retire_active_probe(
+    mut active: Map<u64, u64>,
+    mut timers: std.sys.TimerHeap,
+    mut pool: SlotPool,
+    probe_key: u64,
+) -> bool {
+    match active.lookup(probe_key) {
+        .Some(slot) => {
+            timers.set(slot, .None)
+            let _ = active.remove(probe_key)
+            pool.release(slot)
+            true
+        },
+        .None => false,
+    }
+}
+
+/// Updates state and per-host counts for a terminal outcome, returning the
+/// host counts when this conclusion finishes the host.
+priv fn record_terminal_probe(
+    mut state: ScanState,
+    mut host_counts: Vec<HostCounts>,
+    mut host_done: Vec<bool>,
+    host_idx: u64,
+    port: u16,
+    decision: SynReplyDecision,
+    now_ns: u64,
+) -> Option<HostCounts> {
+    let host_finished = if decision == SynReplyDecision.Open {
+        state.record_open(host_idx, port, now_ns)
+    } else if decision == SynReplyDecision.Closed {
+        state.record_closed(host_idx, now_ns)
+    } else if decision == SynReplyDecision.Filtered {
+        state.record_filtered(host_idx, now_ns)
+    } else {
+        false
+    }
+    let c = host_counts[host_idx]
+    c.scanned += 1u64
+    if decision == SynReplyDecision.Open {
+        c.open += 1u64
+    } else if decision == SynReplyDecision.Closed {
+        c.closed += 1u64
+    } else if decision == SynReplyDecision.Filtered {
+        c.filtered += 1u64
+    }
+    host_counts[host_idx] = c
+    if host_finished {
+        host_done[host_idx] = true
+        .Some(c)
+    } else {
+        .None
+    }
+}
+
+/// Runs a stateless raw-L3 IPv4 SYN scan.
+///
+/// Raw socket setup failures return `ConnectError` with code
+/// `cap_net_raw_required`. Capability is dropped immediately after the raw
+/// sockets are opened. `signal_fd` uses the same cancellation token contract
+/// as `run_connect`; callers must provide the services listed on this file.
+pub fn run_syn(
+    plan: ScanPlan,
+    signal_fd: Option<i32>,
+    set_no_new_privs: bool,
+    on_event: (ConnectEvent) -> () fails E,
+) -> ConnectOutcome
+    needs {
+        bloodscan.net.RawSockSys,
+        std.sys.Poll,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.Fs,
+    }
+    fails { ConnectError, E }
+{
+    let ScanPlan { targets, ports, options } = plan
+    let host_count = targets.len()
+    let port_count = ports.len()
+    let requested_cap = if options.concurrency < 1u64 { 1u64 } else { options.concurrency }
+    let configured_cap = if requested_cap > SYN_MAX_CONCURRENCY {
+        SYN_MAX_CONCURRENCY
+    } else {
+        requested_cap
+    }
+    let timeout_ns = std.u64.saturating_mul(options.timeout_ms, 1_000_000u64)
+    let tries: u8 = if options.tries < 1u8 {
+        1u8
+    } else if options.tries > SYN_MAX_TRIES {
+        SYN_MAX_TRIES
+    } else {
+        options.tries
+    }
+    let start_ns = std.sys.Clock.now()
+
+    let target_v4s: Vec<std.sys.Ipv4Addr> = Vec.with_capacity(host_count)
+    let hi: u64 = 0
+    while hi < host_count {
+        let v4 = match targets[hi].ip {
+            .V4(v) => v,
+            .V6(_) => fail ConnectError {
+                code: "unsupported_mode",
+                message: "syn engine supports IPv4 targets only",
+            },
+        }
+        target_v4s.push(v4)
+        hi += 1
+    }
+
+    let sip_key = std.crypto.SipKey.random() catch {
+        std.os.Errno { code } => fail ConnectError {
+            code: "io_error",
+            message: "failed to generate SYN cookie key: errno $code",
+        },
+    }
+    let rand_res = try std.sys.Random.bytes(8u64)
+    let random_bits = match rand_res {
+        .Ok(bytes) => random_u64_from_bytes(bytes.view_of()),
+        .Err(std.os.Errno { code }) => fail ConnectError {
+            code: "io_error",
+            message: "failed to draw randomized source-port base: errno $code",
+        },
+    }
+    let (eph_lo, eph_hi) = read_ephemeral_bounds()
+    let busy_ports = collect_busy_ports()
+    let base = match choose_port_block_base(tries, eph_lo, eph_hi, busy_ports.view_of(), random_bits) {
+        .Some(b) => b,
+        .None => fail ConnectError {
+            code: "io_error",
+            message: "no free source-port block outside the ephemeral range",
+        },
+    }
+
+    let tx_fd: i32 = -1i32
+    let rx_tcp_fd: i32 = -1i32
+    let rx_icmp_fd: i32 = -1i32
+
+    tx_fd = bloodscan.net.open_tx() catch {
+        std.os.Errno { code } => fail ConnectError {
+            code: "cap_net_raw_required",
+            message: "opening raw IPv4 transmit socket failed (CAP_NET_RAW required): errno $code",
+        },
+    }
+    let block_hi: u32 = base.to_u32() + tries.to_u32() - 1u32
+    rx_tcp_fd = bloodscan.net.open_rx_tcp(base.to_u32(), block_hi) catch {
+        std.os.Errno { code } => {
+            close_raw_fds(tx_fd, rx_tcp_fd, rx_icmp_fd)
+            fail ConnectError {
+                code: "cap_net_raw_required",
+                message: "opening raw TCP receive socket failed (CAP_NET_RAW required): errno $code",
+            }
+        },
+    }
+    rx_icmp_fd = bloodscan.net.open_rx_icmp() catch {
+        std.os.Errno { code } => {
+            close_raw_fds(tx_fd, rx_tcp_fd, rx_icmp_fd)
+            fail ConnectError {
+                code: "cap_net_raw_required",
+                message: "opening raw ICMP receive socket failed (CAP_NET_RAW required): errno $code",
+            }
+        },
+    }
+
+    let nb_ok = try {
+        bloodscan.net.set_nonblocking(tx_fd)?
+        bloodscan.net.set_nonblocking(rx_tcp_fd)?
+        bloodscan.net.set_nonblocking(rx_icmp_fd)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if !nb_ok {
+        close_raw_fds(tx_fd, rx_tcp_fd, rx_icmp_fd)
+        fail ConnectError {
+            code: "io_error",
+            message: "failed to make raw sockets non-blocking",
+        }
+    }
+
+    let drop_res = try bloodscan.net.drop_net_raw(set_no_new_privs)
+    match drop_res {
+        .Ok(_) => (),
+        .Err(std.os.Errno { code }) => {
+            close_raw_fds(tx_fd, rx_tcp_fd, rx_icmp_fd)
+            fail ConnectError {
+                code: "io_error",
+                message: "failed to drop CAP_NET_RAW after raw socket setup: errno $code",
+            }
+        },
+    }
+
+    let poll: std.sys.Poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { .. } => {
+            close_raw_fds(tx_fd, rx_tcp_fd, rx_icmp_fd)
+            fail ConnectError {
+                code: "io_error",
+                message: "failed to open poller",
+            }
+        },
+    }
+    errdefer cleanup_syn_resources(mut poll, tx_fd, rx_tcp_fd, rx_icmp_fd)
+
+    let reg_tcp = try std.sys.Poll.register(
+        mut poll,
+        rx_tcp_fd,
+        std.sys.Token { raw: SYN_RX_TCP_TOKEN_RAW },
+        std.sys.Interest.of(.Readable),
+    )
+    match reg_tcp {
+        .Ok(_) => (),
+        .Err(_) => fail ConnectError {
+            code: "io_error",
+            message: "failed to register raw TCP receive socket",
+        },
+    }
+    let reg_icmp = try std.sys.Poll.register(
+        mut poll,
+        rx_icmp_fd,
+        std.sys.Token { raw: SYN_RX_ICMP_TOKEN_RAW },
+        std.sys.Interest.of(.Readable),
+    )
+    match reg_icmp {
+        .Ok(_) => (),
+        .Err(_) => fail ConnectError {
+            code: "io_error",
+            message: "failed to register raw ICMP receive socket",
+        },
+    }
+
+    let signal_token = std.sys.Token { raw: SYN_SIGNAL_TOKEN_RAW }
+    let signal_registered = false
+    if signal_fd is .Some(sfd) {
+        let reg = try std.sys.Poll.register(
+            mut poll,
+            sfd,
+            signal_token,
+            std.sys.Interest.of(.Readable),
+        )
+        match reg {
+            .Ok(_) => {
+                signal_registered = true
+            },
+            .Err(_) => fail ConnectError {
+                code: "io_error",
+                message: "failed to register signal fd",
+            },
+        }
+    }
+
+    let local_v4s: Vec<std.sys.Ipv4Addr> = Vec.with_capacity(host_count)
+    let hosts_by_ip: Map<u32, u64> = Map.with_capacity<u32, u64>(host_count)
+    let host_i: u64 = 0
+    while host_i < host_count {
+        let target_ip = target_v4s[host_i]
+        let src_res = try bloodscan.net.src_ip(target_ip.bits())
+        let local_bits = match src_res {
+            .Ok(bits) => bits,
+            .Err(std.os.Errno { code }) => fail ConnectError {
+                code: "io_error",
+                message: "failed to determine local source IPv4 for ${target_ip.text()}: errno $code",
+            },
+        }
+        local_v4s.push(std.sys.Ipv4Addr.from_bits(local_bits))
+        hosts_by_ip.insert(target_ip.bits(), host_i)
+        host_i += 1
+    }
+
+    let state = ScanState.new(host_count, port_count, start_ns)
+    let pool = SlotPool.new(configured_cap)
+    let bucket = TokenBucket.new(options.rate_pps, start_ns)
+    let bc = BackpressureController.new(configured_cap)
+    let timers = std.sys.TimerHeap.new()
+    let iter = ProbeIter.new(host_count, port_count)
+    let total_probes = iter.total()
+    let pending = Vec.new<Probe>()
+    let ready = Vec.with_capacity<std.sys.PollEvent>(64u64)
+    let host_counts = Vec.filled(host_count, syn_zero_counts())
+    let host_done = Vec.filled(host_count, false)
+    let active: Map<u64, u64> = Map.with_capacity<u64, u64>(configured_cap)
+    let recv_buf: [u8; 2048] = [0u8; 2048]
+
+    if port_count == 0u64 {
+        let h: u64 = 0
+        while h < host_count {
+            let counts = host_counts[h]
+            on_event(ConnectEvent.HostDone {
+                host_idx: h,
+                ip: targets[h].ip,
+                counts: counts,
+                duration_ms: 0u64,
+                interrupted: false,
+            })?
+            host_done[h] = true
+            h += 1
+        }
+    }
+
+    let backpressure_warned = false
+    let last_progress_ns = start_ns
+    let complete = false
+    let interrupted = false
+    let retry_not_before_ns: u64 = 0u64
+
+    while true {
+        if ScanState.total_done(state) >= total_probes {
+            complete = true
+            break
+        }
+
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= last_progress_ns
+            && now_ns - last_progress_ns >= SYN_PROGRESS_INTERVAL_NS
+        {
+            let done = ScanState.total_done(state)
+            let open = ScanState.total_open(state)
+            let elapsed = now_ns - start_ns
+            let pps = if elapsed > 0u64 {
+                std.u64.saturating_mul(done, 1_000_000_000u64) / elapsed
+            } else {
+                0u64
+            }
+            on_event(ConnectEvent.Progress {
+                done: done,
+                total: total_probes,
+                open: open,
+                pps: pps,
+            })?
+            last_progress_ns = now_ns
+        }
+
+        let launch_stop = false
+        while !launch_stop && pool.in_flight() < bc.current_cap() {
+            if now_ns < retry_not_before_ns {
+                break
+            }
+            let next_probe: Option<Probe> = match pending.try_pop() {
+                .Some(p) => .Some(p),
+                .None => iter.next(ports),
+            }
+            let probe = match next_probe {
+                .Some(p) => p,
+                .None => break,
+            }
+            if !bucket.try_take(now_ns) {
+                pending.push(probe)
+                break
+            }
+            let target_ip = target_v4s[probe.host_idx]
+            let local_ip = local_v4s[probe.host_idx]
+            let local_port = bloodscan.net.src_port_for(base, probe.attempt)
+            let seq = bloodscan.net.issue_cookie(
+                sip_key,
+                local_ip,
+                target_ip,
+                local_port,
+                probe.port,
+            )
+            let packet = bloodscan.net.build_syn(
+                local_ip,
+                target_ip,
+                local_port,
+                probe.port,
+                seq,
+            )
+            let send_res = try bloodscan.net.send(tx_fd, packet.view_of(), target_ip.bits())
+            match send_res {
+                .Ok(_) => {
+                    match pool.acquire() {
+                        .Some(slot) => {
+                            pool.set_fd(slot, -1i32)
+                            pool.set_host_idx(slot, probe.host_idx)
+                            pool.set_port_idx(slot, probe.port_idx)
+                            pool.set_port(slot, probe.port)
+                            pool.set_attempt(slot, probe.attempt)
+                            active.insert(syn_probe_key(probe.host_idx, probe.port), slot)
+                            let deadline = std.u64.saturating_add(now_ns, timeout_ns)
+                            timers.set(slot, .Some(deadline))
+                        },
+                        .None => fail ConnectError {
+                            code: "io_error",
+                            message: "slot pool exhausted",
+                        },
+                    }
+                },
+                .Err(std.os.Errno { code }) => {
+                    match classify_send_errno(code) {
+                        .Retry => pending.push(probe),
+                        .Backpressure => {
+                            pending.push(probe)
+                            if bc.on_backpressure(now_ns) {
+                                backpressure_warned = true
+                                on_event(ConnectEvent.Warning {
+                                    code: "backpressure",
+                                    message: "syn transmit backpressure: reducing concurrency",
+                                    target: .None,
+                                })?
+                            }
+                            if bc.should_abort(now_ns) {
+                                fail ConnectError {
+                                    code: "backpressure_abort",
+                                    message: "backpressure persisted at concurrency 1",
+                                }
+                            }
+                            retry_not_before_ns = std.u64.saturating_add(now_ns, SYN_RAW_RETRY_PAUSE_NS)
+                            launch_stop = true
+                        },
+                        .Filtered => {
+                            bc.on_clean_completion()
+                            let finished = record_terminal_probe(
+                                mut state,
+                                mut host_counts,
+                                mut host_done,
+                                probe.host_idx,
+                                probe.port,
+                                SynReplyDecision.Filtered,
+                                now_ns,
+                            )
+                            match finished {
+                                .Some(c) => on_event(ConnectEvent.HostDone {
+                                    host_idx: probe.host_idx,
+                                    ip: targets[probe.host_idx].ip,
+                                    counts: c,
+                                    duration_ms: syn_elapsed_ms(now_ns, start_ns),
+                                    interrupted: false,
+                                })?,
+                                .None => (),
+                            }
+                        },
+                        .Fatal => fail ConnectError {
+                            code: "io_error",
+                            message: "raw IPv4 send failed: errno $code",
+                        },
+                    }
+                },
+            }
+        }
+
+        if ScanState.total_done(state) >= total_probes {
+            complete = true
+            break
+        }
+
+        let wait_now = std.sys.Clock.now()
+        let since_progress = if wait_now >= last_progress_ns {
+            wait_now - last_progress_ns
+        } else {
+            0u64
+        }
+        let tick_wait = if since_progress >= SYN_PROGRESS_INTERVAL_NS {
+            0u64
+        } else {
+            SYN_PROGRESS_INTERVAL_NS - since_progress
+        }
+        let wait_timeout = tick_wait
+        let has_pending_probe = !pending.is_empty() || ProbeIter.remaining(iter) > 0u64
+        if has_pending_probe && pool.in_flight() < bc.current_cap() {
+            let token_wait: u64 = match bucket.wait_ns(wait_now) {
+                .Some(wait_ns) => wait_ns,
+                .None => 0u64,
+            }
+            let pause_wait: u64 = if wait_now < retry_not_before_ns {
+                retry_not_before_ns - wait_now
+            } else {
+                0u64
+            }
+            let launch_wait = if token_wait > pause_wait { token_wait } else { pause_wait }
+            if launch_wait < wait_timeout {
+                wait_timeout = launch_wait
+            }
+        }
+
+        let wait_res = try std.sys.Poll.wait_timers(
+            mut poll,
+            mut timers,
+            mut ready,
+            .Some(wait_timeout),
+        )
+        match wait_res {
+            .Ok(_) => (),
+            .Err(_) => fail ConnectError {
+                code: "io_error",
+                message: "poll wait failed",
+            },
+        }
+
+        let interrupted_now = std.sys.Poller.was_interrupted(poll)
+        if !interrupted_now && signal_registered {
+            let ri: u64 = 0
+            while ri < ready.len() {
+                let ev = ready[ri]
+                if ev.token.raw == SYN_SIGNAL_TOKEN_RAW {
+                    interrupted_now = true
+                    break
+                }
+                ri += 1
+            }
+        }
+        if interrupted_now {
+            let event_now = std.sys.Clock.now()
+            state.finalize_interrupted(event_now)
+            let h: u64 = 0
+            while h < host_count {
+                if !host_done[h] {
+                    let c = host_counts[h]
+                    let rem = if port_count > c.scanned {
+                        port_count - c.scanned
+                    } else {
+                        0u64
+                    }
+                    c.scanned += rem
+                    c.unknown += rem
+                    host_counts[h] = c
+                    host_done[h] = true
+                    on_event(ConnectEvent.HostDone {
+                        host_idx: h,
+                        ip: targets[h].ip,
+                        counts: c,
+                        duration_ms: syn_elapsed_ms(event_now, start_ns),
+                        interrupted: true,
+                    })?
+                }
+                h += 1
+            }
+            let summary = state.summary()
+            let hosts = state.into_host_results()
+            cleanup_syn_resources(mut poll, tx_fd, rx_tcp_fd, rx_icmp_fd)
+            interrupted = true
+            return ConnectOutcome {
+                hosts: hosts,
+                summary: summary,
+                duration_ms: syn_elapsed_ms(event_now, start_ns),
+                complete: false,
+                interrupted: interrupted,
+                backpressure_warned: backpressure_warned,
+            }
+        }
+
+        let event_now = std.sys.Clock.now()
+        let ei: u64 = 0
+        while ei < ready.len() {
+            let ev = ready[ei]
+            ei += 1
+            if ev.token.timer_slot() is .Some(slot) {
+                if timers.take_fired(slot) {
+                    timers.set(slot, .None)
+                    if pool.is_active(slot) {
+                        let host_idx = pool.host_idx(slot)
+                        let port_idx = pool.port_idx(slot)
+                        let port = pool.port(slot)
+                        let attempt = pool.attempt(slot)
+                        let probe_key = syn_probe_key(host_idx, port)
+                        let _ = active.remove(probe_key)
+                        pool.release(slot)
+                        let retry_next = attempt.to_u64() + 1u64 < tries.to_u64()
+                        if retry_next {
+                            pending.push(Probe {
+                                host_idx: host_idx,
+                                port_idx: port_idx,
+                                port: port,
+                                attempt: attempt + 1u8,
+                            })
+                        } else {
+                            bc.on_clean_completion()
+                            let finished = record_terminal_probe(
+                                mut state,
+                                mut host_counts,
+                                mut host_done,
+                                host_idx,
+                                port,
+                                SynReplyDecision.Filtered,
+                                event_now,
+                            )
+                            match finished {
+                                .Some(c) => on_event(ConnectEvent.HostDone {
+                                    host_idx: host_idx,
+                                    ip: targets[host_idx].ip,
+                                    counts: c,
+                                    duration_ms: syn_elapsed_ms(event_now, start_ns),
+                                    interrupted: false,
+                                })?,
+                                .None => (),
+                            }
+                        }
+                    }
+                }
+                continue
+            }
+
+            let token_raw = ev.token.raw
+            if token_raw == SYN_RX_TCP_TOKEN_RAW {
+                let draining = true
+                while draining {
+                    let got_res = try bloodscan.net.recv(rx_tcp_fd, mut recv_buf)
+                    match got_res {
+                        .Ok(0u64) => draining = false,
+                        .Ok(got) => {
+                            let parsed = bloodscan.net.parse_ipv4_tcp(recv_buf[0..got])
+                            match parsed {
+                                .Some(reply) => {
+                                    match hosts_by_ip.lookup(reply.src_ip.bits()) {
+                                        .Some(host_idx) => {
+                                            let local_ip = local_v4s[host_idx]
+                                            let target_ip = target_v4s[host_idx]
+                                            let decision = classify_tcp_reply(
+                                                sip_key,
+                                                local_ip,
+                                                target_ip,
+                                                base,
+                                                tries,
+                                                reply,
+                                            )
+                                            if decision != SynReplyDecision.Ignore {
+                                                let probe_key = syn_probe_key(host_idx, reply.src_port)
+                                                if retire_active_probe(mut active, mut timers, mut pool, probe_key) {
+                                                    if decision == SynReplyDecision.Open {
+                                                        on_event(ConnectEvent.OpenPort {
+                                                            host_idx: host_idx,
+                                                            ip: targets[host_idx].ip,
+                                                            port: reply.src_port,
+                                                        })?
+                                                    }
+                                                    bc.on_clean_completion()
+                                                    let finished = record_terminal_probe(
+                                                        mut state,
+                                                        mut host_counts,
+                                                        mut host_done,
+                                                        host_idx,
+                                                        reply.src_port,
+                                                        decision,
+                                                        event_now,
+                                                    )
+                                                    match finished {
+                                                        .Some(c) => on_event(ConnectEvent.HostDone {
+                                                            host_idx: host_idx,
+                                                            ip: targets[host_idx].ip,
+                                                            counts: c,
+                                                            duration_ms: syn_elapsed_ms(event_now, start_ns),
+                                                            interrupted: false,
+                                                        })?,
+                                                        .None => (),
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        .None => (),
+                                    }
+                                },
+                                .None => (),
+                            }
+                        },
+                        .Err(std.os.Errno { code }) => {
+                            if code == std.os.EAGAIN {
+                                draining = false
+                            } else if code != std.os.EINTR {
+                                fail ConnectError {
+                                    code: "io_error",
+                                    message: "raw TCP receive failed: errno $code",
+                                }
+                            }
+                        },
+                    }
+                }
+            } else if token_raw == SYN_RX_ICMP_TOKEN_RAW {
+                let draining = true
+                while draining {
+                    let got_res = try bloodscan.net.recv(rx_icmp_fd, mut recv_buf)
+                    match got_res {
+                        .Ok(0u64) => draining = false,
+                        .Ok(got) => {
+                            let parsed = bloodscan.net.parse_icmp_unreachable(recv_buf[0..got])
+                            match parsed {
+                                .Some(info) => {
+                                    match hosts_by_ip.lookup(info.inner_dst_ip.bits()) {
+                                        .Some(host_idx) => {
+                                            let local_ip = local_v4s[host_idx]
+                                            let target_ip = target_v4s[host_idx]
+                                            let decision = classify_icmp_reply(
+                                                sip_key,
+                                                local_ip,
+                                                target_ip,
+                                                base,
+                                                tries,
+                                                info,
+                                            )
+                                            if decision == SynReplyDecision.Filtered {
+                                                let probe_key = syn_probe_key(host_idx, info.inner_dst_port)
+                                                if retire_active_probe(mut active, mut timers, mut pool, probe_key) {
+                                                    bc.on_clean_completion()
+                                                    let finished = record_terminal_probe(
+                                                        mut state,
+                                                        mut host_counts,
+                                                        mut host_done,
+                                                        host_idx,
+                                                        info.inner_dst_port,
+                                                        decision,
+                                                        event_now,
+                                                    )
+                                                    match finished {
+                                                        .Some(c) => on_event(ConnectEvent.HostDone {
+                                                            host_idx: host_idx,
+                                                            ip: targets[host_idx].ip,
+                                                            counts: c,
+                                                            duration_ms: syn_elapsed_ms(event_now, start_ns),
+                                                            interrupted: false,
+                                                        })?,
+                                                        .None => (),
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        .None => (),
+                                    }
+                                },
+                                .None => (),
+                            }
+                        },
+                        .Err(std.os.Errno { code }) => {
+                            if code == std.os.EAGAIN {
+                                draining = false
+                            } else if code != std.os.EINTR {
+                                fail ConnectError {
+                                    code: "io_error",
+                                    message: "raw ICMP receive failed: errno $code",
+                                }
+                            }
+                        },
+                    }
+                }
+            }
+        }
+    }
+
+    cleanup_syn_resources(mut poll, tx_fd, rx_tcp_fd, rx_icmp_fd)
+    let end_ns = std.sys.Clock.now()
+    let summary = state.summary()
+    let hosts = state.into_host_results()
+    ConnectOutcome {
+        hosts: hosts,
+        summary: summary,
+        duration_ms: syn_elapsed_ms(end_ns, start_ns),
+        complete: complete,
+        interrupted: interrupted,
+        backpressure_warned: backpressure_warned,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests (pure logic, no raw privileges required)
+// ---------------------------------------------------------------------------
+
+priv fn syn_test_ip(a: u8, b: u8, c: u8, d: u8) -> std.sys.Ipv4Addr {
+    std.sys.Ipv4Addr.from_octets([a, b, c, d])
+}
+
+priv fn syn_test_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+}
+
+priv fn syn_test_plus_one(cookie: u32) -> u32 {
+    if cookie == std.u32.MAX { 0u32 } else { cookie + 1u32 }
+}
+
+test "parse listening ports extracts ipv4 and ipv6 LISTEN sockets" {
+    let text = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 12345 1\n   1: 0100007F:0050 00000000:0000 01 00000000:00000000 00:00000000 00000000  1000        0 12346 1\n   2: 00000000000000000000000000000000:0050 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 12347 1\n"
+    let ports = parse_listening_ports(text)
+    assert ports.len() == 2u64
+    assert ports[0] == 8080u16
+    assert ports[1] == 80u16
+
+    let none = parse_listening_ports("")
+    assert none.len() == 0u64
+}
+
+test "parse ephemeral bounds falls back on malformed proc text" {
+    assert parse_ephemeral_bounds_text("32768\t60999\n") == (32768u64, 60999u64)
+    assert parse_ephemeral_bounds_text("10000 20000") == (10000u64, 20000u64)
+    assert parse_ephemeral_bounds_text("") == (SYN_DEFAULT_EPHEMERAL_LO, SYN_DEFAULT_EPHEMERAL_HI)
+    assert parse_ephemeral_bounds_text("60999 32768") == (SYN_DEFAULT_EPHEMERAL_LO, SYN_DEFAULT_EPHEMERAL_HI)
+    assert parse_ephemeral_bounds_text("32768 70000") == (SYN_DEFAULT_EPHEMERAL_LO, SYN_DEFAULT_EPHEMERAL_HI)
+    assert parse_ephemeral_bounds_text("abc 60999") == (SYN_DEFAULT_EPHEMERAL_LO, SYN_DEFAULT_EPHEMERAL_HI)
+}
+
+test "choose port block base prefers high range outside ephemeral and avoids busy ports" {
+    let no_busy: [u16; 0] = []
+    let base = choose_port_block_base(1u8, 32768u64, 60999u64, no_busy, 0u64)
+    assert base == .Some(61000u16)
+    let last = choose_port_block_base(1u8, 32768u64, 60999u64, no_busy, 4535u64)
+    assert last == .Some(65535u16)
+    let wrapped = choose_port_block_base(1u8, 32768u64, 60999u64, no_busy, 4536u64)
+    assert wrapped == .Some(61000u16)
+
+    let tries8 = choose_port_block_base(8u8, 32768u64, 60999u64, no_busy, 4528u64)
+    assert tries8 == .Some(65528u16)
+    if tries8 is .Some(b) {
+        assert b.to_u64() + 8u64 - 1u64 == 65535u64
+    }
+
+    let busy: [u16; 8] = [61000, 61001, 61002, 61003, 61004, 61005, 61006, 61007]
+    let after_busy = choose_port_block_base(8u8, 32768u64, 60999u64, busy, 0u64)
+    assert after_busy == .Some(61008u16)
+
+    let with_busy_single = choose_port_block_base(1u8, 32768u64, 60999u64, [61000u16], 0u64)
+    assert with_busy_single == .Some(61001u16)
+}
+
+test "choose port block base falls back to low range and rejects exhausted ranges" {
+    let no_busy: [u16; 0] = []
+    let low = choose_port_block_base(1u8, 32768u64, 65535u64, no_busy, 0u64)
+    assert low == .Some(1024u16)
+    let low_tries8 = choose_port_block_base(8u8, 32768u64, 65535u64, no_busy, 0u64)
+    assert low_tries8 == .Some(1024u16)
+    if low_tries8 is .Some(b) {
+        assert b.to_u64() + 7u64 < 32768u64
+    }
+    let none = choose_port_block_base(1u8, 1024u64, 65535u64, no_busy, 0u64)
+    assert none.is_none()
+    let huge_tries = choose_port_block_base(255u8, 32768u64, 60999u64, no_busy, 0u64)
+    assert huge_tries.is_none()
+}
+
+test "random bytes fold little endian and handle short slices" {
+    let bytes: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+    assert random_u64_from_bytes(bytes) == 0x0807060504030201u64
+    let short: [u8; 2] = [0x34, 0x12]
+    assert random_u64_from_bytes(short) == 0x1234u64
+    let empty: [u8; 0] = []
+    assert random_u64_from_bytes(empty) == 0u64
+}
+
+test "classify tcp reply validates cookie flags tuple and port block" {
+    let key = syn_test_key()
+    let local = syn_test_ip(10, 0, 0, 1)
+    let target = syn_test_ip(10, 0, 0, 2)
+    let base: u16 = 61000u16
+    let tries: u8 = 4u8
+    let local_port = bloodscan.net.src_port_for(base, 0u8)
+    let cookie = bloodscan.net.issue_cookie(key, local, target, local_port, 443u16)
+    let ack = syn_test_plus_one(cookie)
+
+    let syn_ack = bloodscan.net.ParsedTcpReply {
+        src_ip: target,
+        dst_ip: local,
+        src_port: 443u16,
+        dst_port: local_port,
+        seq: 1000u32,
+        ack: ack,
+        flags: bloodscan.net.TCP_FLAG_SYN | bloodscan.net.TCP_FLAG_ACK,
+        payload_offset: 40u64,
+    }
+    assert classify_tcp_reply(key, local, target, base, tries, syn_ack) == SynReplyDecision.Open
+
+    let rst_ack = bloodscan.net.ParsedTcpReply {
+        src_ip: target,
+        dst_ip: local,
+        src_port: 443u16,
+        dst_port: local_port,
+        seq: 0u32,
+        ack: ack,
+        flags: bloodscan.net.TCP_FLAG_RST | bloodscan.net.TCP_FLAG_ACK,
+        payload_offset: 40u64,
+    }
+    assert classify_tcp_reply(key, local, target, base, tries, rst_ack) == SynReplyDecision.Closed
+
+    let forged = bloodscan.net.ParsedTcpReply {
+        src_ip: target,
+        dst_ip: local,
+        src_port: 443u16,
+        dst_port: local_port,
+        seq: 1000u32,
+        ack: cookie,
+        flags: bloodscan.net.TCP_FLAG_SYN | bloodscan.net.TCP_FLAG_ACK,
+        payload_offset: 40u64,
+    }
+    assert classify_tcp_reply(key, local, target, base, tries, forged) == SynReplyDecision.Ignore
+
+    let wrong_flags = bloodscan.net.ParsedTcpReply {
+        src_ip: target,
+        dst_ip: local,
+        src_port: 443u16,
+        dst_port: local_port,
+        seq: 1000u32,
+        ack: ack,
+        flags: bloodscan.net.TCP_FLAG_ACK,
+        payload_offset: 40u64,
+    }
+    assert classify_tcp_reply(key, local, target, base, tries, wrong_flags) == SynReplyDecision.Ignore
+
+    let out_of_block = bloodscan.net.ParsedTcpReply {
+        src_ip: target,
+        dst_ip: local,
+        src_port: 443u16,
+        dst_port: 61004u16,
+        seq: 1000u32,
+        ack: ack,
+        flags: bloodscan.net.TCP_FLAG_SYN | bloodscan.net.TCP_FLAG_ACK,
+        payload_offset: 40u64,
+    }
+    assert classify_tcp_reply(key, local, target, base, tries, out_of_block) == SynReplyDecision.Ignore
+
+    let wrong_host = bloodscan.net.ParsedTcpReply {
+        src_ip: syn_test_ip(10, 0, 0, 3),
+        dst_ip: local,
+        src_port: 443u16,
+        dst_port: local_port,
+        seq: 1000u32,
+        ack: ack,
+        flags: bloodscan.net.TCP_FLAG_SYN | bloodscan.net.TCP_FLAG_ACK,
+        payload_offset: 40u64,
+    }
+    assert classify_tcp_reply(key, local, target, base, tries, wrong_host) == SynReplyDecision.Ignore
+}
+
+test "classify icmp unreachable validates quote tuple and cookie" {
+    let key = syn_test_key()
+    let local = syn_test_ip(10, 0, 0, 1)
+    let target = syn_test_ip(10, 0, 0, 2)
+    let base: u16 = 61000u16
+    let tries: u8 = 4u8
+    let local_port = bloodscan.net.src_port_for(base, 2u8)
+    let cookie = bloodscan.net.issue_cookie(key, local, target, local_port, 80u16)
+    let info = bloodscan.net.IcmpUnreachable {
+        code: 3u8,
+        inner_src_ip: local,
+        inner_dst_ip: target,
+        inner_src_port: local_port,
+        inner_dst_port: 80u16,
+        inner_seq: cookie,
+    }
+    assert classify_icmp_reply(key, local, target, base, tries, info) == SynReplyDecision.Filtered
+
+    let forged = bloodscan.net.IcmpUnreachable {
+        code: 3u8,
+        inner_src_ip: local,
+        inner_dst_ip: target,
+        inner_src_port: local_port,
+        inner_dst_port: 80u16,
+        inner_seq: cookie + 1u32,
+    }
+    assert classify_icmp_reply(key, local, target, base, tries, forged) == SynReplyDecision.Ignore
+
+    let out_of_block = bloodscan.net.IcmpUnreachable {
+        code: 3u8,
+        inner_src_ip: local,
+        inner_dst_ip: target,
+        inner_src_port: 61004u16,
+        inner_dst_port: 80u16,
+        inner_seq: cookie,
+    }
+    assert classify_icmp_reply(key, local, target, base, tries, out_of_block) == SynReplyDecision.Ignore
+
+    let wrong_port = bloodscan.net.IcmpUnreachable {
+        code: 3u8,
+        inner_src_ip: local,
+        inner_dst_ip: target,
+        inner_src_port: local_port,
+        inner_dst_port: 81u16,
+        inner_seq: cookie,
+    }
+    assert classify_icmp_reply(key, local, target, base, tries, wrong_port) == SynReplyDecision.Ignore
+}
+
+test "record terminal probe updates packed state and host completion" {
+    let state = ScanState.new(1u64, 2u64, 0u64)
+    let host_counts = Vec.filled(1u64, syn_zero_counts())
+    let host_done = Vec.filled(1u64, false)
+    let open_tail = record_terminal_probe(
+        mut state,
+        mut host_counts,
+        mut host_done,
+        0u64,
+        80u16,
+        SynReplyDecision.Open,
+        5_000_000u64,
+    )
+    assert open_tail.is_none()
+    assert !host_done[0]
+    assert host_counts[0].scanned == 1u64
+    assert host_counts[0].open == 1u64
+    assert ScanState.total_open(state) == 1u64
+    assert ScanState.total_done(state) == 1u64
+
+    let finished = record_terminal_probe(
+        mut state,
+        mut host_counts,
+        mut host_done,
+        0u64,
+        443u16,
+        SynReplyDecision.Filtered,
+        9_000_000u64,
+    )
+    assert finished.is_some()
+    assert host_done[0]
+    assert host_counts[0].scanned == 2u64
+    assert host_counts[0].filtered == 1u64
+    assert ScanState.total_done(state) == 2u64
+    match finished {
+        .Some(c) => {
+            assert c.scanned == 2u64
+            assert c.open == 1u64
+            assert c.filtered == 1u64
+        },
+        .None => assert false,
+    }
+}
+
+test "classify send errno maps retry backpressure filtered and fatal" {
+    assert classify_send_errno(std.os.EINTR) == SynSendAction.Retry
+    assert classify_send_errno(std.os.EAGAIN) == SynSendAction.Backpressure
+    assert classify_send_errno(std.os.ENOBUFS) == SynSendAction.Backpressure
+    assert classify_send_errno(std.os.ENOMEM) == SynSendAction.Backpressure
+    assert classify_send_errno(std.os.ENETUNREACH) == SynSendAction.Filtered
+    assert classify_send_errno(std.os.EHOSTUNREACH) == SynSendAction.Filtered
+    assert classify_send_errno(std.os.EINVAL) == SynSendAction.Fatal
+}

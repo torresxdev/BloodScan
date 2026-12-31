@@ -1,0 +1,176 @@
+namespace bloodscan.net
+
+/// Compute a stateless SYN cookie for one probe tuple.
+///
+/// The cookie is the low 32 bits of SipHash-1-3 over the big-endian tuple
+/// `src_ip(4) || dst_ip(4) || src_port(2) || dst_port(2)`.
+pub fn issue_cookie(
+    key: std.crypto.SipKey,
+    src_ip: std.sys.Ipv4Addr,
+    dst_ip: std.sys.Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+) -> u32 {
+    let data: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let s = src_ip.octets()
+    let d = dst_ip.octets()
+    data[0] = s[0]
+    data[1] = s[1]
+    data[2] = s[2]
+    data[3] = s[3]
+    data[4] = d[0]
+    data[5] = d[1]
+    data[6] = d[2]
+    data[7] = d[3]
+    data[8] = (src_port >> 8).to_u8()
+    data[9] = (src_port & 0xff).to_u8()
+    data[10] = (dst_port >> 8).to_u8()
+    data[11] = (dst_port & 0xff).to_u8()
+    let h = std.crypto.SipKey.hash13(key, data)
+    (h & 0xffff_ffff).to_u32()
+}
+
+/// Validate the acknowledgment number of a SYN-ACK or RST+ACK reply against
+/// the probe tuple (`local -> remote`): `reply_ack` must equal the probe
+/// cookie plus one modulo 2^32.
+pub fn reply_ack_valid(
+    key: std.crypto.SipKey,
+    local_ip: std.sys.Ipv4Addr,
+    local_port: u16,
+    remote_ip: std.sys.Ipv4Addr,
+    remote_port: u16,
+    reply_ack: u32,
+) -> bool {
+    let expected = issue_cookie(key, local_ip, remote_ip, local_port, remote_port)
+    reply_ack == cookie_plus_one(expected)
+}
+
+/// Validate a sequence number quoted by an ICMP destination-unreachable
+/// against the probe tuple (`local -> remote`): the quoted seq must equal the
+/// probe cookie exactly.
+pub fn icmp_seq_valid(
+    key: std.crypto.SipKey,
+    local_ip: std.sys.Ipv4Addr,
+    local_port: u16,
+    remote_ip: std.sys.Ipv4Addr,
+    remote_port: u16,
+    quoted_seq: u32,
+) -> bool {
+    let expected = issue_cookie(key, local_ip, remote_ip, local_port, remote_port)
+    quoted_seq == expected
+}
+
+/// Source port for attempt `attempt` of a source-port block starting at
+/// `base`. Returns `base + attempt` saturated at 65535 so malformed inputs
+/// never overflow; callers must choose `base <= 65535 - tries + 1` so valid
+/// attempts stay within the block.
+pub fn src_port_for(base: u16, attempt: u8) -> u16 {
+    std.u16.saturating_add(base, attempt.to_u16())
+}
+
+priv fn cookie_plus_one(cookie: u32) -> u32 {
+    if cookie == std.u32.MAX {
+        0u32
+    } else {
+        cookie + 1u32
+    }
+}
+
+priv fn cookie_test_ip(a: u8, b: u8, c: u8, d: u8) -> std.sys.Ipv4Addr {
+    std.sys.Ipv4Addr.from_octets([a, b, c, d])
+}
+
+test "issue_cookie matches fixed SipHash-1-3 vectors" {
+    let key = std.crypto.SipKey.from_bytes([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+    let ip1 = cookie_test_ip(10, 0, 0, 1)
+    let ip2 = cookie_test_ip(10, 0, 0, 2)
+    let ip3 = cookie_test_ip(10, 0, 0, 3)
+    assert issue_cookie(key, ip1, ip2, 1234, 80) == 0x8988_0e06
+    assert issue_cookie(key, ip1, ip3, 1234, 80) == 0x22a9_e5b6
+    assert issue_cookie(key, ip2, ip1, 1234, 80) == 0xa41c_cfa7
+    assert issue_cookie(key, ip1, ip2, 1235, 80) == 0xcca4_4d34
+    assert issue_cookie(key, ip1, ip2, 1234, 443) == 0x2f45_d7c1
+
+    let key2 = std.crypto.SipKey.from_bytes([
+        0xde, 0xad, 0xbe, 0xef, 0x01, 0x23, 0x45, 0x67,
+        0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98,
+    ])
+    assert issue_cookie(
+        key2,
+        cookie_test_ip(192, 168, 1, 10),
+        cookie_test_ip(192, 168, 1, 20),
+        61000,
+        443,
+    ) == 0xdd25_d251
+}
+
+test "issue_cookie isolates hosts ports and tuple order" {
+    let key = std.crypto.SipKey.from_bytes([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+    let a = cookie_test_ip(10, 0, 0, 1)
+    let b = cookie_test_ip(10, 0, 0, 2)
+    let c = cookie_test_ip(10, 0, 0, 3)
+    let base = issue_cookie(key, a, b, 1234, 80)
+    assert issue_cookie(key, a, c, 1234, 80) != base
+    assert issue_cookie(key, b, a, 1234, 80) != base
+    assert issue_cookie(key, a, b, 1235, 80) != base
+    assert issue_cookie(key, a, b, 1234, 443) != base
+    assert issue_cookie(key, a, b, 80, 1234) != base
+    assert issue_cookie(key, a, b, 0x0102, 0x0304) != issue_cookie(key, a, b, 0x0201, 0x0304)
+}
+
+test "reply_ack_valid requires cookie plus one for the exact tuple" {
+    let key = std.crypto.SipKey.from_bytes([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+    let local = cookie_test_ip(10, 0, 0, 1)
+    let remote = cookie_test_ip(10, 0, 0, 2)
+    let cookie = issue_cookie(key, local, remote, 1234, 80)
+    let ack = cookie + 1
+    assert reply_ack_valid(key, local, 1234, remote, 80, ack)
+    assert !reply_ack_valid(key, local, 1234, remote, 80, cookie)
+    assert !reply_ack_valid(key, local, 1234, remote, 80, ack + 1)
+    assert !reply_ack_valid(key, local, 1234, remote, 80, 0)
+    assert !reply_ack_valid(key, local, 1234, remote, 81, ack)
+    assert !reply_ack_valid(key, local, 1235, remote, 80, ack)
+    assert !reply_ack_valid(key, local, 1234, cookie_test_ip(10, 0, 0, 3), 80, ack)
+    assert !reply_ack_valid(key, remote, 1234, local, 80, ack)
+}
+
+test "reply_ack_valid rejects forged values across keys and hosts" {
+    let key = std.crypto.SipKey.from_bytes([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+    let wrong_key = std.crypto.SipKey.from_bytes([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    let local = cookie_test_ip(10, 0, 0, 1)
+    let host_a = cookie_test_ip(10, 0, 0, 2)
+    let host_b = cookie_test_ip(10, 0, 0, 3)
+    let cookie_a = issue_cookie(key, local, host_a, 1234, 80)
+    let cookie_b = issue_cookie(key, local, host_b, 1234, 80)
+    assert reply_ack_valid(key, local, 1234, host_a, 80, cookie_a + 1)
+    assert !reply_ack_valid(key, local, 1234, host_b, 80, cookie_a + 1)
+    assert !reply_ack_valid(wrong_key, local, 1234, host_a, 80, cookie_a + 1)
+    assert !reply_ack_valid(key, local, 1234, host_b, 80, cookie_b)
+    assert !reply_ack_valid(key, local, 1234, host_b, 80, cookie_a ^ cookie_b)
+}
+
+test "icmp_seq_valid matches the exact probe cookie" {
+    let key = std.crypto.SipKey.from_bytes([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+    let wrong_key = std.crypto.SipKey.from_bytes([9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9])
+    let local = cookie_test_ip(10, 0, 0, 1)
+    let remote = cookie_test_ip(10, 0, 0, 2)
+    let other = cookie_test_ip(10, 0, 0, 3)
+    let cookie = issue_cookie(key, local, remote, 1234, 80)
+    assert icmp_seq_valid(key, local, 1234, remote, 80, cookie)
+    assert !icmp_seq_valid(key, local, 1234, remote, 80, cookie + 1)
+    assert !icmp_seq_valid(key, local, 1234, remote, 80, 0)
+    assert !icmp_seq_valid(key, local, 1234, remote, 81, cookie)
+    assert !icmp_seq_valid(key, local, 1235, remote, 80, cookie)
+    assert !icmp_seq_valid(key, local, 1234, other, 80, cookie)
+    assert !icmp_seq_valid(key, remote, 1234, local, 80, cookie)
+    assert !icmp_seq_valid(wrong_key, local, 1234, remote, 80, cookie)
+}
+
+test "src_port_for adds attempt and saturates at u16 max" {
+    assert src_port_for(61000, 0) == 61000
+    assert src_port_for(61000, 7) == 61007
+    assert src_port_for(65530, 0) == 65530
+    assert src_port_for(65530, 5) == 65535
+    assert src_port_for(65535, 1) == 65535
+    assert src_port_for(65530, 255) == 65535
+}

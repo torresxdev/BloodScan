@@ -16,7 +16,7 @@ bloodscan <target...> [-p <ports>] [options] [-- <nmap-args...>]
 | --- | --- | --- |
 | `<target...>` | required | IPv4/IPv6 literals, IPv4 CIDR, comma lists, hostnames. **IPv6 CIDR is always rejected in v1** (exit 2, `invalid_target`) |
 | `-p, --ports <spec>` | 1-65535 | Single (80), range (1-1024), comma list, `top100`, `top1000` |
-| `--mode <auto\|connect\|syn>` | auto | auto = syn when `CAP_NET_RAW` works and all hosts are IPv4, else connect (always connect before v0.2). syn before v0.2 → exit 2 (`unsupported_mode`) |
+| `--mode <auto\|connect\|syn>` | auto | auto = syn when `CAP_NET_RAW` works and all hosts are IPv4, else connect. Explicit syn with an IPv6 target → exit 2 (`unsupported_mode`); syn without `CAP_NET_RAW` → exit 1 (`cap_net_raw_required`) |
 | `--timeout <ms>` | 1000 | Per-attempt timeout, both engines |
 | `--tries <n>` | 1 | Total attempts per port, 1..=8, both engines; only timeouts are retried |
 | `--concurrency <n\|auto>` | auto | Max in-flight probes, both engines; formulas in Section 3 |
@@ -42,8 +42,10 @@ values) → exit 2 (`invalid_option`).
 - **stderr**: banner, progress line, warnings, errors. Nothing on stderr is part
   of the result contract except exit codes.
 - **Nmap**: runs only in human mode when `--no-nmap`, `--quiet`, `--json`,
-  `--ndjson` are all unset, per host with ≥ 1 open port. Its output goes to the
-  terminal, never into `-o FILE`.
+  `--ndjson` are all unset and the scan was not interrupted, per host with
+  ≥ 1 open port. Its output goes to the terminal, never into `-o FILE`.
+  All-zero hosts skip Nmap with a `zero_open_ports` warning; a missing nmap
+  warns `nmap_missing` and exits 0; a non-zero nmap exits 1 (`nmap_failed`).
 - **`-o FILE`**: receives the same result content as stdout, always without
   ANSI color (stdout may be colored when it is a TTY). JSON is written
   atomically (`std.sys.Fs.write_atomic`); human and NDJSON output stream

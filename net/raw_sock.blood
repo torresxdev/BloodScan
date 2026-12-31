@@ -1,0 +1,91 @@
+namespace bloodscan.net
+
+/// Linux raw L3 socket primitives implemented in `csrc/raw_sock.c`.
+/// Negative C return values are surfaced as `std.os.Errno` failures.
+pub extern service RawSockSys {
+    @target(os: "linux")
+    priv fn probe() -> i32 fails { std.os.Errno } = "bs_raw_probe";
+
+    @target(os: "linux")
+    priv fn drop_net_raw(set_no_new_privs: i32) -> i32 fails { std.os.Errno } = "bs_cap_drop_net_raw";
+
+    @target(os: "linux")
+    priv fn open_tx() -> i32 fails { std.os.Errno } = "bs_raw_open_tx";
+
+    @target(os: "linux")
+    priv fn open_rx_tcp(port_lo: u32, port_hi: u32) -> i32 fails { std.os.Errno } = "bs_raw_open_rx_tcp";
+
+    @target(os: "linux")
+    priv fn open_rx_icmp() -> i32 fails { std.os.Errno } = "bs_raw_open_rx_icmp";
+
+    @target(os: "linux")
+    priv fn set_nonblocking(fd: i32) -> i32 fails { std.os.Errno } = "bs_raw_set_nonblocking";
+
+    @target(os: "linux")
+    priv fn send(fd: i32, pkt: [u8], dst_ip_host: u32) -> i64 fails { std.os.Errno } = "bs_raw_send";
+
+    @target(os: "linux")
+    priv fn recv(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "bs_raw_recv";
+
+    @target(os: "linux")
+    priv fn src_ip(dst_ip_host: u32, mut out_src_ip_host: u32) -> i32 fails { std.os.Errno } = "bs_raw_src_ip";
+
+    @target(os: "linux")
+    priv fn close(fd: i32) -> i32 fails { std.os.Errno } = "bs_raw_close";
+}
+
+/// Probe whether `CAP_NET_RAW` allows opening a raw IPv4 transmit socket.
+pub fn probe() needs { RawSockSys } fails { std.os.Errno } {
+    let _ = RawSockSys.probe()?
+}
+
+/// Drop `CAP_NET_RAW`; optionally set `PR_SET_NO_NEW_PRIVS` when no Nmap
+/// handoff is planned.
+pub fn drop_net_raw(set_no_new_privs: bool) needs { RawSockSys } fails { std.os.Errno } {
+    let flag: i32 = if set_no_new_privs { 1 } else { 0 }
+    let _ = RawSockSys.drop_net_raw(flag)?
+}
+
+/// Open an IPv4 raw transmit socket (`IPPROTO_RAW`, `IP_HDRINCL`).
+pub fn open_tx() -> i32 needs { RawSockSys } fails { std.os.Errno } {
+    RawSockSys.open_tx()?
+}
+
+/// Open an IPv4 raw TCP receive socket filtered to destination ports in `[port_lo, port_hi]`.
+pub fn open_rx_tcp(port_lo: u32, port_hi: u32) -> i32 needs { RawSockSys } fails { std.os.Errno } {
+    RawSockSys.open_rx_tcp(port_lo, port_hi)?
+}
+
+/// Open an IPv4 raw ICMP receive socket.
+pub fn open_rx_icmp() -> i32 needs { RawSockSys } fails { std.os.Errno } {
+    RawSockSys.open_rx_icmp()?
+}
+
+/// Set `O_NONBLOCK` on a raw socket descriptor.
+pub fn set_nonblocking(fd: i32) needs { RawSockSys } fails { std.os.Errno } {
+    let _ = RawSockSys.set_nonblocking(fd)?
+}
+
+/// Send one complete IPv4 packet to `dst_ip_host` (host byte order); returns bytes sent.
+pub fn send(fd: i32, pkt: [u8], dst_ip_host: u32) -> u64 needs { RawSockSys } fails { std.os.Errno } {
+    let sent = RawSockSys.send(fd, pkt, dst_ip_host)?
+    sent.to_u64()
+}
+
+/// Receive one packet into `buf`; returns bytes received (0 possible).
+pub fn recv(fd: i32, mut buf: [u8]) -> u64 needs { RawSockSys } fails { std.os.Errno } {
+    let got = RawSockSys.recv(fd, mut buf)?
+    got.to_u64()
+}
+
+/// Look up the kernel-selected source IPv4 address for `dst_ip_host` (both host byte order).
+pub fn src_ip(dst_ip_host: u32) -> u32 needs { RawSockSys } fails { std.os.Errno } {
+    let out_src_ip_host: u32 = 0
+    let _ = RawSockSys.src_ip(dst_ip_host, mut out_src_ip_host)?
+    out_src_ip_host
+}
+
+/// Close a raw socket descriptor.
+pub fn close(fd: i32) needs { RawSockSys } fails { std.os.Errno } {
+    let _ = RawSockSys.close(fd)?
+}

@@ -1,0 +1,216 @@
+namespace bloodscan.output
+
+/// Outcome of attempting the Nmap handoff for one host.
+pub enum NmapRunResult {
+    Ran,
+    Missing { detail: str },
+    Failed { detail: str },
+}
+
+/// Compresses a list of open ports into a sorted, deduplicated Nmap port
+/// specification (`22,80-82,443`). An empty list yields the empty string.
+pub fn compress_ports(ports: [u16]) -> str {
+    if ports.len() == 0 {
+        return ""
+    }
+    let sorted = ports.to_vec()
+    sorted.sort()
+    let unique = Vec.with_capacity<u16>(sorted.len())
+    let idx: u64 = 0
+    while idx < sorted.len() {
+        let port = sorted[idx]
+        if unique.len() == 0 || unique[unique.len() - 1] != port {
+            unique.push(port)
+        }
+        idx += 1
+    }
+    let out = ""
+    let i: u64 = 0
+    while i < unique.len() {
+        let start = unique[i]
+        let end = start
+        let next = i + 1
+        while next < unique.len()
+            && unique[next].to_u64() == end.to_u64() + 1
+        {
+            end = unique[next]
+            next += 1
+        }
+        if out.len() > 0 {
+            out.push(",")
+        }
+        std.text.push_u64(mut out, start.to_u64())
+        if end != start {
+            out.push("-")
+            std.text.push_u64(mut out, end.to_u64())
+        }
+        i = next
+    }
+    out
+}
+
+/// Builds the Nmap argument vector for one host: `-Pn [-6] -p <ranges> <ip>`
+/// followed by user arguments after `--` verbatim (program name excluded).
+pub fn build_nmap_args(
+    ip: std.sys.IpAddr,
+    open_ports: [u16],
+    user_args: [str],
+) -> Vec<str> {
+    let args = Vec.new<str>()
+    args.push("-Pn")
+    match std.sys.IpAddr.family(ip) {
+        .V6 => args.push("-6"),
+        .V4 => (),
+    }
+    args.push("-p")
+    args.push(compress_ports(open_ports))
+    args.push(ip.text())
+    for arg in user_args {
+        args.push(arg.clone())
+    }
+    args
+}
+
+/// Builds the process command for one host using argv primitives only (never
+/// a shell string): `std.sys.command` + `std.sys.arg`.
+pub fn build_nmap_command(
+    nmap_path: str,
+    ip: std.sys.IpAddr,
+    open_ports: [u16],
+    user_args: [str],
+) -> std.sys.Command {
+    let cmd = std.sys.command(nmap_path)
+    for arg in build_nmap_args(ip, open_ports, user_args) {
+        std.sys.arg(mut cmd, arg)
+    }
+    cmd
+}
+
+/// Runs Nmap for one host with inherited stdout/stderr and null stdin so its
+/// output reaches the terminal and never the discovery result streams.
+pub fn run_host(
+    nmap_path: str,
+    ip: std.sys.IpAddr,
+    open_ports: [u16],
+    user_args: [str],
+) -> NmapRunResult needs { std.sys.Process } {
+    let cmd = build_nmap_command(nmap_path, ip, open_ports, user_args)
+    cmd.stdout = std.sys.Stream.Inherit
+    cmd.stderr = std.sys.Stream.Inherit
+    let res = try std.sys.Process.run_status(cmd)
+    match res {
+        .Err(err) => .Missing { detail: std.text.show(err) },
+        .Ok(output) => match output.status {
+            .Code { code } => {
+                if code == 0u8 {
+                    .Ran
+                } else {
+                    .Failed { detail: "nmap exited with status ${code.to_u64()}" }
+                }
+            }
+            .Signal { number } => .Failed {
+                detail: "nmap was terminated by signal ${number.to_u64()}",
+            },
+            .Unknown => .Failed { detail: "nmap ended with an unknown status" },
+        },
+    }
+}
+
+test "compress ports sorts deduplicates and folds runs" {
+    assert compress_ports([]) == ""
+    assert compress_ports([22]) == "22"
+    assert compress_ports([22, 80, 81, 82, 443]) == "22,80-82,443"
+    assert compress_ports([443, 22, 82, 80, 81, 22]) == "22,80-82,443"
+    assert compress_ports([80, 81]) == "80-81"
+    assert compress_ports([1, 2, 3, 5, 7, 8]) == "1-3,5,7-8"
+    assert compress_ports([65534, 65535]) == "65534-65535"
+    assert compress_ports([1, 3, 5]) == "1,3,5"
+}
+
+test "build nmap args covers ipv4 and ipv6 prefixes" {
+    let v4 = std.sys.IpAddr.parse("10.10.11.5")?
+    let v6 = std.sys.IpAddr.parse("dead:beef::1")?
+    let v4_args = build_nmap_args(v4, [22, 80, 81, 82, 443], [])
+    assert v4_args.len() == 4
+    assert v4_args[0] == "-Pn"
+    assert v4_args[1] == "-p"
+    assert v4_args[2] == "22,80-82,443"
+    assert v4_args[3] == "10.10.11.5"
+
+    let v6_args = build_nmap_args(v6, [443], ["-sV"])
+    assert v6_args.len() == 6
+    assert v6_args[0] == "-Pn"
+    assert v6_args[1] == "-6"
+    assert v6_args[2] == "-p"
+    assert v6_args[3] == "443"
+    assert v6_args[4] == "dead:beef::1"
+    assert v6_args[5] == "-sV"
+}
+
+test "build nmap args appends passthrough args verbatim" {
+    let ip = std.sys.IpAddr.parse("192.0.2.1")?
+    let args = build_nmap_args(
+        ip,
+        [80],
+        ["-sV", "--script", "banner", "-p", "1-100", "--", "literal arg"],
+    )
+    assert args.len() == 11
+    assert args[0] == "-Pn"
+    assert args[1] == "-p"
+    assert args[2] == "80"
+    assert args[3] == "192.0.2.1"
+    assert args[4] == "-sV"
+    assert args[5] == "--script"
+    assert args[6] == "banner"
+    assert args[7] == "-p"
+    assert args[8] == "1-100"
+    assert args[9] == "--"
+    assert args[10] == "literal arg"
+    let with_space = build_nmap_args(ip, [22], ["--script", "banner and more"])
+    assert with_space[5] == "banner and more"
+}
+
+test "build nmap command uses argv not shell splitting" {
+    let ip = std.sys.IpAddr.parse("2001:db8::5")?
+    let cmd = build_nmap_command(
+        "/tmp/fake nmap",
+        ip,
+        [22, 23, 80],
+        ["-sV", "--script", "http-title"],
+    )
+    assert cmd.program == "/tmp/fake nmap"
+    assert cmd.args.len() == 8
+    assert cmd.args[0] == "-Pn"
+    assert cmd.args[1] == "-6"
+    assert cmd.args[2] == "-p"
+    assert cmd.args[3] == "22-23,80"
+    assert cmd.args[4] == "2001:db8::5"
+    assert cmd.args[5] == "-sV"
+    assert cmd.args[6] == "--script"
+    assert cmd.args[7] == "http-title"
+}
+
+test "run host handles success and missing binary with process test layer" {
+    let ip = std.sys.IpAddr.parse("127.0.0.1")?
+    provide { std.sys.Process.Test } {
+        match run_host("nmap", ip, [22], []) {
+            .Ran => (),
+            .Missing { detail } => {
+                let _ = detail
+                assert false
+            }
+            .Failed { detail } => {
+                let _ = detail
+                assert false
+            }
+        }
+        match run_host("", ip, [22], []) {
+            .Missing { detail } => assert !detail.is_empty(),
+            .Ran => assert false,
+            .Failed { detail } => {
+                let _ = detail
+                assert false
+            }
+        }
+    }
+}

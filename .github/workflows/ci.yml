@@ -242,6 +242,9 @@ jobs:
       - name: Run rootless fixture smoke
         run: bash tests/netns.sh smoke ./bloodscan
 
+      - name: Run rootless SYN smoke
+        run: bash tests/netns.sh syn-smoke ./bloodscan
+
       - name: Run rootless E2E suite
         run: bash tests/netns.sh e2e ./bloodscan
 

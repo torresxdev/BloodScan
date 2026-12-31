@@ -94,13 +94,17 @@ sudo via `std.sim.NetEnv` and rootless `unshare --user --map-root-user --net`.
    - S1–S3 (including full 65,535-port runs) and S4–S5 (1,000-port set or
      100–200 ms timeout) across T0 (connect IPv4/IPv6 + syn L3), T1
      (connect + syn), T1-tun (connect + syn L3), and T2 without loss.
+   - Implemented commands: `tests/netns.sh smoke`, `syn-smoke` (SYN S1/S2/
+     S4/S5 on T0), `veth-smoke --require-veth` (connect + SYN on T1),
+     `tun-smoke --require-tun` (connect + SYN on T1-tun), and `e2e`.
    - Exact open-port set and `counts` (open/closed/filtered/unknown)
      must match fixture ground truth.
 3. **Cross-engine parity:** connect and syn produce identical port sets and
    counts on every T0/T1/T1-tun/T2 fixture.
 4. **Error, privilege, signal, and pipe handling:**
-   - Bad/conflicting flags (exit 2), `--mode syn` before v0.2 (exit 2),
-     missing `CAP_NET_RAW` with `--mode syn` (exit 1), `--mode auto` fallback
+   - Bad/conflicting flags (exit 2), `--mode syn` with IPv6 targets
+     (exit 2, `unsupported_mode`), missing `CAP_NET_RAW` with `--mode syn`
+     (exit 1, `cap_net_raw_required`), `--mode auto` fallback
      (`syn_fallback_connect`, exit 0).
    - Capability drop verified via `/proc/self/status` (`CapEff` zeroed after
      raw socket open, before DNS/Nmap).

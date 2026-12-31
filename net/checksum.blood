@@ -1,0 +1,158 @@
+namespace bloodscan.net
+
+/// Internet checksum (RFC 1071) over arbitrary octets.
+///
+/// Words are summed in network (big-endian) byte order. An odd trailing byte
+/// is padded with a zero low byte. The folded carry and one's complement are
+/// returned in host order. Callers must zero the checksum field before
+/// calling and store the returned value big-endian.
+pub fn checksum16(data: [u8]) -> u16 {
+    fold_checksum(sum_bytes(0u64, data))
+}
+
+/// IPv4 header checksum.
+///
+/// The checksum covers the header bytes indicated by IHL. The caller must
+/// zero the checksum field before calling; the returned host-order value is
+/// stored big-endian at header bytes 10..11. Returns 0 for a malformed or
+/// truncated header (length < 20, IHL < 5, or IHL beyond the slice).
+pub fn ipv4_checksum(header: [u8]) -> u16 {
+    if header.len() < 20 {
+        return 0
+    }
+    let ihl_words = header[0] & 0x0f
+    if ihl_words < 5 {
+        return 0
+    }
+    let hlen = ihl_words.to_u64() * 4
+    if hlen > header.len() {
+        return 0
+    }
+    checksum16(header[0..hlen])
+}
+
+/// TCP checksum including the IPv4 pseudo-header (RFC 793).
+///
+/// The pseudo-header is `src_ip(4) || dst_ip(4) || 0 || 6 || tcp_len(2)`.
+/// The caller must zero the checksum field in `tcp_segment` before calling;
+/// the returned host-order value is stored big-endian in the TCP header.
+pub fn tcp_checksum(src_ip: std.sys.Ipv4Addr, dst_ip: std.sys.Ipv4Addr, tcp_segment: [u8]) -> u16 {
+    let s = src_ip.octets()
+    let d = dst_ip.octets()
+    let sum: u64 = 0
+    sum += (s[0].to_u64() << 8) | s[1].to_u64()
+    sum += (s[2].to_u64() << 8) | s[3].to_u64()
+    sum += (d[0].to_u64() << 8) | d[1].to_u64()
+    sum += (d[2].to_u64() << 8) | d[3].to_u64()
+    sum += 6u64
+    sum += tcp_segment.len() & 0xffff
+    fold_checksum(sum_bytes(sum, tcp_segment))
+}
+
+priv fn sum_bytes(seed: u64, data: [u8]) -> u64 {
+    let sum = seed
+    let i: u64 = 0
+    while i + 1 < data.len() {
+        sum += (data[i].to_u64() << 8) | data[i + 1].to_u64()
+        i += 2
+    }
+    if i < data.len() {
+        sum += data[i].to_u64() << 8
+    }
+    sum
+}
+
+priv fn fold_checksum(total: u64) -> u16 {
+    let sum = total
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16)
+    }
+    (sum ^ 0xffff).to_u16()
+}
+
+priv fn checksum_test_ipv4(a: u8, b: u8, c: u8, d: u8) -> std.sys.Ipv4Addr {
+    std.sys.Ipv4Addr.from_octets([a, b, c, d])
+}
+
+test "checksum16 matches RFC 1071 and odd-length vectors" {
+    let empty: [u8; 0] = []
+    assert checksum16(empty) == 0xffff
+    assert checksum16([0x00, 0x01]) == 0xfffe
+    assert checksum16([0x00, 0x00]) == 0xffff
+    assert checksum16([0x01, 0x02]) == 0xfefd
+    assert checksum16([0x01, 0x02, 0x03]) == 0xfbfd
+    assert checksum16([0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7]) == 0x220d
+}
+
+test "checksum16 carry folding wraps multiple times" {
+    let words: [u8; 8] = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
+    assert checksum16(words) == 0x0000
+}
+
+test "ipv4_checksum matches known header vectors" {
+    let header: [u8; 20] = [
+        0x45, 0x00, 0x00, 0x3c, 0x1c, 0x46, 0x40, 0x00, 0x40, 0x06,
+        0x00, 0x00, 0xc0, 0xa8, 0x00, 0x01, 0xc0, 0xa8, 0x00, 0xc7,
+    ]
+    assert ipv4_checksum(header) == 0x9c5d
+
+    let filled: [u8; 20] = [
+        0x45, 0x00, 0x00, 0x3c, 0x1c, 0x46, 0x40, 0x00, 0x40, 0x06,
+        0x9c, 0x5d, 0xc0, 0xa8, 0x00, 0x01, 0xc0, 0xa8, 0x00, 0xc7,
+    ]
+    assert ipv4_checksum(filled) == 0x0000
+}
+
+test "ipv4_checksum honors IHL and rejects malformed headers" {
+    let with_options: [u8; 24] = [
+        0x46, 0x00, 0x00, 0x18, 0x00, 0x01, 0x40, 0x00, 0x40, 0x06,
+        0x00, 0x00, 0x0a, 0x00, 0x00, 0x01, 0x0a, 0x00, 0x00, 0x02,
+        0x01, 0x01, 0x01, 0x01,
+    ]
+    assert ipv4_checksum(with_options) == 0x23db
+
+    let short: [u8; 10] = [0x45, 0x00, 0x00, 0x14, 0x00, 0x00, 0x40, 0x00, 0x40, 0x06]
+    assert ipv4_checksum(short) == 0
+    assert ipv4_checksum([0x44, 0x00, 0x00, 0x14]) == 0
+
+    let truncated_ihl: [u8; 20] = [
+        0x46, 0x00, 0x00, 0x14, 0x00, 0x00, 0x40, 0x00, 0x40, 0x06,
+        0x00, 0x00, 0x0a, 0x00, 0x00, 0x01, 0x0a, 0x00, 0x00, 0x02,
+    ]
+    assert ipv4_checksum(truncated_ihl) == 0
+}
+
+test "tcp_checksum matches pseudo-header vectors" {
+    let src = checksum_test_ipv4(10, 0, 0, 1)
+    let dst = checksum_test_ipv4(10, 0, 0, 2)
+    let segment: [u8; 32] = [
+        0x04, 0xd2, 0x00, 0x50, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x00, 0x80, 0x02, 0xff, 0xff,
+        0x00, 0x00, 0x00, 0x00,
+        0x02, 0x04, 0x05, 0xb4, 0x04, 0x02, 0x01, 0x01,
+        0x03, 0x03, 0x07, 0x01,
+    ]
+    assert tcp_checksum(src, dst, segment) == 0x4ff2
+
+    let src2 = checksum_test_ipv4(192, 168, 1, 10)
+    let dst2 = checksum_test_ipv4(192, 168, 1, 20)
+    assert tcp_checksum(src2, dst2, segment) == 0xe085
+
+    let filled: [u8; 32] = [
+        0x04, 0xd2, 0x00, 0x50, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x00, 0x80, 0x02, 0xff, 0xff,
+        0x4f, 0xf2, 0x00, 0x00,
+        0x02, 0x04, 0x05, 0xb4, 0x04, 0x02, 0x01, 0x01,
+        0x03, 0x03, 0x07, 0x01,
+    ]
+    assert tcp_checksum(src, dst, filled) == 0x0000
+}
+
+test "tcp_checksum handles odd and empty segment lengths" {
+    let src = checksum_test_ipv4(1, 2, 3, 4)
+    let dst = checksum_test_ipv4(5, 6, 7, 8)
+    let empty: [u8; 0] = []
+    assert tcp_checksum(src, dst, empty) == 0xefe5
+    assert tcp_checksum(src, dst, [0xab]) == 0x44e4
+    assert tcp_checksum(src, dst, [0x01, 0x02, 0x03, 0x04, 0x05]) == 0xe6da
+}

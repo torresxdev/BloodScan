@@ -3,4 +3,22 @@ Package {
     version: "0.1.0"
     entry: "bloodscan.main"
     toolchain: "0.0.26"
+    ffi: Ffi {
+        symbols: [
+            "bs_raw_probe",
+            "bs_cap_drop_net_raw",
+            "bs_raw_open_tx",
+            "bs_raw_open_rx_tcp",
+            "bs_raw_open_rx_icmp",
+            "bs_raw_set_nonblocking",
+            "bs_raw_send",
+            "bs_raw_recv",
+            "bs_raw_src_ip",
+            "bs_raw_close",
+        ]
+        linux: Link {
+            c_sources: ["csrc/raw_sock.c"]
+            include_dirs: ["csrc"]
+        }
+    }
 }

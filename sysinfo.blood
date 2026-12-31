@@ -232,6 +232,33 @@ pub fn effective_connect_concurrency(
     }
 }
 
+/// Effective SYN concurrency and whether an explicit request was clamped, per
+/// schema.md section 3. Stateless probes need no per-probe descriptors.
+pub fn effective_syn_concurrency(
+    requested: Option<u64>,
+    rate_pps: u64,
+    timeout_ms: u64,
+) -> (u64, bool) {
+    if requested is .Some(n) {
+        if n > 65536u64 {
+            return (65536u64, true)
+        }
+        return (n, false)
+    }
+    if rate_pps == 0u64 {
+        return (65536u64, false)
+    }
+    let window = std.u64.saturating_mul(rate_pps, timeout_ms) / 1000u64
+    let capped = if window < 1024u64 {
+        1024u64
+    } else if window > 65536u64 {
+        65536u64
+    } else {
+        window
+    }
+    (capped, false)
+}
+
 /// Maps a Linux `/sys/class/net/<iface>/type` value to `LinkKind`.
 pub fn parse_arphrd_type(text: str) -> LinkKind {
     let n = parse_decimal_u64(text)
@@ -451,6 +478,18 @@ test "effective connect concurrency" {
     assert effective_connect_concurrency(.Some(5000), 1048576, 28232) == (4096, true)
     assert effective_connect_concurrency(.Some(1000), 1048576, 1024) == (512, true)
     assert effective_connect_concurrency(.Some(1), 1048576, 28232) == (1, false)
+}
+
+test "effective syn concurrency formulas and caps" {
+    assert effective_syn_concurrency(.None, 0u64, 1000u64) == (65536u64, false)
+    assert effective_syn_concurrency(.None, 100000u64, 1000u64) == (65536u64, false)
+    assert effective_syn_concurrency(.None, 10000u64, 1000u64) == (10000u64, false)
+    assert effective_syn_concurrency(.None, 10000u64, 100u64) == (1024u64, false)
+    assert effective_syn_concurrency(.None, 1u64, 1000u64) == (1024u64, false)
+    assert effective_syn_concurrency(.Some(100000u64), 0u64, 1000u64) == (65536u64, true)
+    assert effective_syn_concurrency(.Some(65536u64), 0u64, 1000u64) == (65536u64, false)
+    assert effective_syn_concurrency(.Some(1000u64), 0u64, 1000u64) == (1000u64, false)
+    assert effective_syn_concurrency(.Some(1u64), 10000u64, 1000u64) == (1u64, false)
 }
 
 test "parse arphrd types" {

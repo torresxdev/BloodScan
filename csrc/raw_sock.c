@@ -1,0 +1,227 @@
+#define _GNU_SOURCE
+
+#include "raw_sock.h"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/capability.h>
+#include <linux/filter.h>
+#include <netinet/in.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+static int32_t bs_save_errno_and_close(int fd, int saved_errno) {
+    (void)close(fd);
+    return -saved_errno;
+}
+
+int32_t bs_raw_probe(void) {
+    int fd = socket(AF_INET, SOCK_RAW, IPPROTO_RAW);
+    if (fd < 0) {
+        return -errno;
+    }
+    (void)close(fd);
+    return 0;
+}
+
+int32_t bs_cap_drop_net_raw(int32_t set_no_new_privs) {
+    struct __user_cap_header_struct hdr;
+    struct __user_cap_data_struct data[2];
+    unsigned int index = (unsigned int)CAP_NET_RAW / 32u;
+    uint32_t bit;
+
+    if (index >= 2u) {
+        return -EINVAL;
+    }
+
+    memset(&hdr, 0, sizeof(hdr));
+    memset(data, 0, sizeof(data));
+    hdr.version = _LINUX_CAPABILITY_VERSION_3;
+    hdr.pid = 0;
+
+    if (syscall(SYS_capget, &hdr, data) < 0) {
+        return -errno;
+    }
+
+    bit = (uint32_t)1u << ((unsigned int)CAP_NET_RAW % 32u);
+    data[index].effective &= ~bit;
+    data[index].permitted &= ~bit;
+    data[index].inheritable &= ~bit;
+
+    if (syscall(SYS_capset, &hdr, data) < 0) {
+        return -errno;
+    }
+
+    if (set_no_new_privs != 0 && prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) {
+        return -errno;
+    }
+    return 0;
+}
+
+int32_t bs_raw_open_tx(void) {
+    int fd = socket(AF_INET, SOCK_RAW, IPPROTO_RAW);
+    int one = 1;
+
+    if (fd < 0) {
+        return -errno;
+    }
+    if (setsockopt(fd, IPPROTO_IP, IP_HDRINCL, &one, (socklen_t)sizeof(one)) < 0) {
+        int saved = errno;
+        return bs_save_errno_and_close(fd, saved);
+    }
+    return (int32_t)fd;
+}
+
+int32_t bs_raw_open_rx_tcp(uint32_t port_lo, uint32_t port_hi) {
+    struct sock_filter insns[] = {
+        /* 0 */ BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 0),
+        /* 1 */ BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0xf0),
+        /* 2 */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x40, 0, 10),
+        /* 3 */ BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 0),
+        /* 4 */ BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0x0f),
+        /* 5 */ BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 5, 0, 7),
+        /* 6 */ BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 9),
+        /* 7 */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 6, 0, 5),
+        /* 8 */ BPF_STMT(BPF_LDX | BPF_B | BPF_MSH, 0),
+        /* 9 */ BPF_STMT(BPF_LD | BPF_H | BPF_IND, 2),
+        /* 10 */ BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, port_lo, 0, 2),
+        /* 11 */ BPF_JUMP(BPF_JMP | BPF_JGT | BPF_K, port_hi, 1, 0),
+        /* 12 */ BPF_STMT(BPF_RET | BPF_K, 0xffffffffu),
+        /* 13 */ BPF_STMT(BPF_RET | BPF_K, 0u),
+    };
+    struct sock_fprog prog;
+    int fd;
+
+    if (port_lo > port_hi || port_hi > 65535u) {
+        return -EINVAL;
+    }
+
+    fd = socket(AF_INET, SOCK_RAW, IPPROTO_TCP);
+    if (fd < 0) {
+        return -errno;
+    }
+
+    prog.len = (unsigned short)(sizeof(insns) / sizeof(insns[0]));
+    prog.filter = insns;
+    if (setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &prog, (socklen_t)sizeof(prog)) < 0) {
+        int saved = errno;
+        return bs_save_errno_and_close(fd, saved);
+    }
+    return (int32_t)fd;
+}
+
+int32_t bs_raw_open_rx_icmp(void) {
+    int fd = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+    if (fd < 0) {
+        return -errno;
+    }
+    return (int32_t)fd;
+}
+
+int32_t bs_raw_set_nonblocking(int32_t fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) {
+        return -errno;
+    }
+    if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        return -errno;
+    }
+    return 0;
+}
+
+int64_t bs_raw_send(int32_t fd, const uint8_t *pkt, uint64_t len, uint32_t dst_ip_host) {
+    struct sockaddr_in dst;
+    ssize_t sent;
+
+    if (pkt == NULL) {
+        return -EINVAL;
+    }
+    if (len > (uint64_t)PTRDIFF_MAX) {
+        return -EMSGSIZE;
+    }
+
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_port = 0;
+    dst.sin_addr.s_addr = htonl(dst_ip_host);
+
+    sent = sendto(fd, pkt, (size_t)len, 0, (const struct sockaddr *)&dst, (socklen_t)sizeof(dst));
+    if (sent < 0) {
+        return -(int64_t)errno;
+    }
+    if ((uint64_t)sent != len) {
+        return -EIO;
+    }
+    return (int64_t)sent;
+}
+
+int64_t bs_raw_recv(int32_t fd, uint8_t *buf, uint64_t cap) {
+    ssize_t got;
+
+    if (buf == NULL && cap != 0u) {
+        return -EINVAL;
+    }
+    if (cap > (uint64_t)PTRDIFF_MAX) {
+        return -EINVAL;
+    }
+
+    got = recv(fd, buf, (size_t)cap, 0);
+    if (got < 0) {
+        return -(int64_t)errno;
+    }
+    return (int64_t)got;
+}
+
+int32_t bs_raw_src_ip(uint32_t dst_ip_host, uint32_t *out_src_ip_host) {
+    struct sockaddr_in dst;
+    struct sockaddr_in src;
+    socklen_t src_len;
+    int fd;
+
+    if (out_src_ip_host == NULL) {
+        return -EINVAL;
+    }
+
+    fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        return -errno;
+    }
+
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(9);
+    dst.sin_addr.s_addr = htonl(dst_ip_host);
+
+    if (connect(fd, (const struct sockaddr *)&dst, (socklen_t)sizeof(dst)) < 0) {
+        int saved = errno;
+        return bs_save_errno_and_close(fd, saved);
+    }
+
+    memset(&src, 0, sizeof(src));
+    src_len = (socklen_t)sizeof(src);
+    if (getsockname(fd, (struct sockaddr *)&src, &src_len) < 0) {
+        int saved = errno;
+        return bs_save_errno_and_close(fd, saved);
+    }
+    (void)close(fd);
+
+    if (src.sin_family != AF_INET) {
+        return -EAFNOSUPPORT;
+    }
+    *out_src_ip_host = ntohl(src.sin_addr.s_addr);
+    return 0;
+}
+
+int32_t bs_raw_close(int32_t fd) {
+    if (close(fd) < 0) {
+        return -errno;
+    }
+    return 0;
+}

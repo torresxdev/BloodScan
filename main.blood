@@ -1,7 +1,6 @@
 namespace bloodscan
 
 priv const VERSION: str = "0.1.0"
-priv const ENGINE_NAME: str = "connect"
 priv const NDJSON_PROGRESS_INTERVAL_NS: u64 = 1_000_000_000
 
 priv enum CallbackStop {
@@ -205,6 +204,164 @@ priv fn is_color_enabled(cfg: CliConfig) -> bool needs { std.sys.Env, std.sys.St
     std.sys.Stdio.is_tty(1)
 }
 
+priv fn probe_raw_available() -> bool needs { bloodscan.net.RawSockSys } {
+    let res = try bloodscan.net.probe()
+    match res {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn all_targets_ipv4(targets: [bloodscan.scan.ScanTarget]) -> bool {
+    for t in targets {
+        match t.ip {
+            .V4(_) => (),
+            .V6(_) => return false,
+        }
+    }
+    true
+}
+
+priv fn handle_engine_event(
+    ev: bloodscan.scan.ConnectEvent,
+    format: OutputFormat,
+    use_color: bool,
+    quiet: bool,
+    ndjson_progress: bool,
+    engine_name: str,
+    mut pb: bloodscan.output.ProgressBar,
+    mut out_file: Option<bloodscan.output.StreamFile>,
+    mut warnings: Vec<bloodscan.output.DiagnosticEntry>,
+    mut host_done_emitted: Vec<bool>,
+    mut last_ndjson_progress_ns: u64,
+) -> () needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { CallbackStop } {
+    match ev {
+        .OpenPort { host_idx: _, ip, port } => {
+            if format == .Human {
+                pb.clear()
+                write_stdout_checked(bloodscan.output.format_open_line(ip, port, use_color))?
+                write_stream_checked(
+                    mut out_file,
+                    bloodscan.output.format_open_line(ip, port, false),
+                )?
+            } else if format == .Ndjson {
+                let line = bloodscan.output.encode_ndjson_open_port(ip.text(), port)
+                write_stdout_checked(line)?
+                write_stream_checked(mut out_file, line)?
+            }
+        },
+        .HostDone { host_idx, ip, counts, duration_ms, interrupted } => {
+            host_done_emitted[host_idx] = true
+            if format == .Human {
+                pb.clear()
+                let line = bloodscan.output.format_host_summary(
+                    ip,
+                    counts,
+                    duration_ms,
+                    engine_name,
+                    interrupted,
+                )
+                write_stdout_checked(line)?
+                write_stream_checked(mut out_file, line)?
+            } else if format == .Ndjson {
+                let line = bloodscan.output.encode_ndjson_host_done(
+                    ip.text(),
+                    duration_ms,
+                    counts,
+                )
+                write_stdout_checked(line)?
+                write_stream_checked(mut out_file, line)?
+            }
+        },
+        .Progress { done, total, open, pps } => {
+            let now_ns = std.sys.Clock.now()
+            if format == .Human {
+                pb.maybe_render(
+                    now_ns,
+                    done,
+                    total,
+                    open,
+                    pps,
+                    compute_eta_secs(done, total, pps),
+                )
+            } else if ndjson_progress {
+                if last_ndjson_progress_ns == 0u64
+                    || now_ns - last_ndjson_progress_ns >= NDJSON_PROGRESS_INTERVAL_NS
+                {
+                    last_ndjson_progress_ns = now_ns
+                    let line = bloodscan.output.encode_ndjson_progress(done, total, open, pps)
+                    write_stdout_checked(line)?
+                    write_stream_checked(mut out_file, line)?
+                }
+            }
+        },
+        .Warning { code, message, target } => {
+            let entry = bloodscan.output.DiagnosticEntry {
+                code: code.clone(),
+                message: message.clone(),
+                target: target.clone(),
+            }
+            let ndjson_line = if format == .Ndjson {
+                bloodscan.output.encode_ndjson_warning(entry)
+            } else {
+                ""
+            }
+            warnings.push(entry)
+            if format == .Human {
+                pb.clear()
+                emit_stderr_warning(quiet, code, message)
+            } else if format == .Ndjson {
+                write_stdout_checked(ndjson_line)?
+                write_stream_checked(mut out_file, ndjson_line)?
+            }
+        },
+    }
+}
+
+priv fn run_nmap_handoff(
+    nmap_path: str,
+    targets: [bloodscan.scan.ScanTarget],
+    results: [bloodscan.scan.HostResult],
+    user_args: [str],
+) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let any_open = for i in 0..targets.len() {
+        if results[i].open_ports.len() > 0 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !any_open {
+        emit_stderr_warning(false, "zero_open_ports", "no open ports found; skipping nmap handoff")
+        return 0
+    }
+    for i in 0..targets.len() {
+        if results[i].open_ports.len() == 0 {
+            continue
+        }
+        let ip = targets[i].ip
+        match bloodscan.output.run_host(nmap_path, ip, results[i].open_ports, user_args) {
+            .Ran => (),
+            .Missing { detail } => {
+                emit_stderr_warning(
+                    false,
+                    "nmap_missing",
+                    "could not run nmap ($nmap_path): $detail",
+                )
+                return 0
+            }
+            .Failed { detail } => {
+                emit_stderr_error(
+                    "nmap_failed",
+                    "nmap failed for ${ip.text()}: $detail",
+                )
+                return 1
+            }
+        }
+    }
+    0
+}
+
 pub fn run_app(args: Vec<str>) -> u8
     needs {
         std.sys.Env,
@@ -215,6 +372,10 @@ pub fn run_app(args: Vec<str>) -> u8
         std.sys.Poll,
         std.sys.Clock,
         std.sys.Signals,
+        std.sys.Process,
+        std.sys.Tty,
+        std.sys.Random,
+        bloodscan.net.RawSockSys,
     }
 {
     run_app_with_signal_fd(args, .None)
@@ -230,6 +391,10 @@ priv fn run_app_with_signal_fd(args: Vec<str>, override_signal_fd: Option<i32>) 
         std.sys.Poll,
         std.sys.Clock,
         std.sys.Signals,
+        std.sys.Process,
+        std.sys.Tty,
+        std.sys.Random,
+        bloodscan.net.RawSockSys,
     }
 {
     let cfg = try {
@@ -270,14 +435,6 @@ priv fn run_app_with_signal_fd(args: Vec<str>, override_signal_fd: Option<i32>) 
     }
     let resolved = resolved_targets.hosts
 
-    let nofile_soft = read_nofile_soft()
-    let port_range_size = read_ephemeral_range()
-    let (eff_conc, was_capped) = effective_connect_concurrency(
-        cfg.concurrency,
-        nofile_soft,
-        port_range_size,
-    )
-
     let links = Vec.with_capacity<LinkKind>(resolved.len())
     let scan_targets = Vec.with_capacity<bloodscan.scan.ScanTarget>(resolved.len())
     for h in resolved {
@@ -290,9 +447,52 @@ priv fn run_app_with_signal_fd(args: Vec<str>, override_signal_fd: Option<i32>) 
         })
     }
 
+    let all_ipv4 = all_targets_ipv4(scan_targets)
+    let use_syn = false
+    let fallback_warning: Option<bloodscan.output.DiagnosticEntry> = .None
+    match cfg.mode {
+        .Connect => (),
+        .Syn => {
+            if !all_ipv4 {
+                emit_stderr_error("unsupported_mode", "syn mode supports IPv4 targets only")
+                return 2
+            }
+            use_syn = true
+        },
+        .Auto => {
+            if all_ipv4 && probe_raw_available() {
+                use_syn = true
+            } else {
+                let message = if all_ipv4 {
+                    "CAP_NET_RAW unavailable; falling back to connect engine"
+                } else {
+                    "syn mode requires IPv4 targets; falling back to connect engine"
+                }
+                fallback_warning = .Some(bloodscan.output.DiagnosticEntry {
+                    code: "syn_fallback_connect",
+                    message: message,
+                    target: .None,
+                })
+            }
+        },
+    }
+    let engine_name = if use_syn { "syn" } else { "connect" }
+
+    let nofile_soft = read_nofile_soft()
+    let port_range_size = read_ephemeral_range()
+
     let eff_rate: u64 = match cfg.rate_pps {
         .Some(r) => r,
-        .None => auto_rate_for_links(links, false),
+        .None => auto_rate_for_links(links, use_syn),
+    }
+    let (eff_conc, was_capped) = if use_syn {
+        effective_syn_concurrency(cfg.concurrency, eff_rate, cfg.timeout_ms)
+    } else {
+        effective_connect_concurrency(
+            cfg.concurrency,
+            nofile_soft,
+            port_range_size,
+        )
     }
 
     let warnings = Vec.new<bloodscan.output.DiagnosticEntry>()
@@ -303,10 +503,19 @@ priv fn run_app_with_signal_fd(args: Vec<str>, override_signal_fd: Option<i32>) 
             target: .Some(tw.token.clone()),
         })
     }
+    match fallback_warning {
+        .Some(fw) => warnings.push(fw),
+        .None => (),
+    }
     if was_capped {
+        let message = if use_syn {
+            "capped concurrency to $eff_conc (syn maximum 65536)"
+        } else {
+            "capped concurrency to $eff_conc (nofile=$nofile_soft, ephemeral_cap=${ephemeral_safe_cap(port_range_size)})"
+        }
         warnings.push(bloodscan.output.DiagnosticEntry {
             code: "concurrency_capped",
-            message: "capped concurrency to $eff_conc (nofile=$nofile_soft, ephemeral_cap=${ephemeral_safe_cap(port_range_size)})",
+            message: message,
             target: .None,
         })
     }
@@ -352,12 +561,19 @@ priv fn run_app_with_signal_fd(args: Vec<str>, override_signal_fd: Option<i32>) 
     let ndjson_progress = cfg.format == .Ndjson && !cfg.quiet && !cfg.no_progress
     let last_ndjson_progress_ns: u64 = 0
 
+    bloodscan.ui.maybe_emit(bloodscan.ui.BannerOptions {
+        pref: cfg.banner,
+        quiet: cfg.quiet,
+        human: cfg.format == .Human,
+        mono: cfg.mono,
+    })
+
     // Emit initial header / warnings for streaming modes.
     if cfg.format == .Ndjson {
         let init_hosts = build_initial_json_hosts(scan_targets)
         let start_line = bloodscan.output.encode_ndjson_scan_start(
             VERSION,
-            ENGINE_NAME,
+            engine_name,
             cfg.mode.as_str(),
             started_at,
             cfg.targets,
@@ -419,87 +635,40 @@ priv fn run_app_with_signal_fd(args: Vec<str>, override_signal_fd: Option<i32>) 
     }
 
     let outcome = try {
-        bloodscan.scan.run_connect(plan, signal_fd, { ev =>
-            match ev {
-                .OpenPort { host_idx: _, ip, port } => {
-                    if cfg.format == .Human {
-                        pb.clear()
-                        write_stdout_checked(bloodscan.output.format_open_line(ip, port, use_color))?
-                        write_stream_checked(
-                            mut out_file,
-                            bloodscan.output.format_open_line(ip, port, false),
-                        )?
-                    } else if cfg.format == .Ndjson {
-                        let line = bloodscan.output.encode_ndjson_open_port(ip.text(), port)
-                        write_stdout_checked(line)?
-                        write_stream_checked(mut out_file, line)?
-                    }
-                }
-                .HostDone { host_idx, ip, counts, duration_ms, interrupted } => {
-                    host_done_emitted[host_idx] = true
-                    if cfg.format == .Human {
-                        pb.clear()
-                        let line = bloodscan.output.format_host_summary(
-                            ip,
-                            counts,
-                            duration_ms,
-                            ENGINE_NAME,
-                            interrupted,
-                        )
-                        write_stdout_checked(line)?
-                        write_stream_checked(mut out_file, line)?
-                    } else if cfg.format == .Ndjson {
-                        let line = bloodscan.output.encode_ndjson_host_done(
-                            ip.text(),
-                            duration_ms,
-                            counts,
-                        )
-                        write_stdout_checked(line)?
-                        write_stream_checked(mut out_file, line)?
-                    }
-                }
-                .Progress { done, total, open, pps } => {
-                    let now_ns = std.sys.Clock.now()
-                    if cfg.format == .Human {
-                        pb.maybe_render(
-                            now_ns,
-                            done,
-                            total,
-                            open,
-                            pps,
-                            compute_eta_secs(done, total, pps),
-                        )
-                    } else if ndjson_progress {
-                        if last_ndjson_progress_ns == 0 || now_ns - last_ndjson_progress_ns >= NDJSON_PROGRESS_INTERVAL_NS {
-                            last_ndjson_progress_ns = now_ns
-                            let line = bloodscan.output.encode_ndjson_progress(done, total, open, pps)
-                            write_stdout_checked(line)?
-                            write_stream_checked(mut out_file, line)?
-                        }
-                    }
-                }
-                .Warning { code, message, target } => {
-                    let entry = bloodscan.output.DiagnosticEntry {
-                        code: code.clone(),
-                        message: message.clone(),
-                        target: target.clone(),
-                    }
-                    let ndjson_line = if cfg.format == .Ndjson {
-                        bloodscan.output.encode_ndjson_warning(entry)
-                    } else {
-                        ""
-                    }
-                    warnings.push(entry)
-                    if cfg.format == .Human {
-                        pb.clear()
-                        emit_stderr_warning(cfg.quiet, code, message)
-                    } else if cfg.format == .Ndjson {
-                        write_stdout_checked(ndjson_line)?
-                        write_stream_checked(mut out_file, ndjson_line)?
-                    }
-                }
-            }
-        })?
+        if use_syn {
+            let set_no_new_privs = !(cfg.format == .Human && !cfg.no_nmap && !cfg.quiet)
+            bloodscan.scan.run_syn(plan, signal_fd, set_no_new_privs, { ev =>
+                handle_engine_event(
+                    ev,
+                    cfg.format,
+                    use_color,
+                    cfg.quiet,
+                    ndjson_progress,
+                    engine_name,
+                    mut pb,
+                    mut out_file,
+                    mut warnings,
+                    mut host_done_emitted,
+                    mut last_ndjson_progress_ns,
+                )?
+            })?
+        } else {
+            bloodscan.scan.run_connect(plan, signal_fd, { ev =>
+                handle_engine_event(
+                    ev,
+                    cfg.format,
+                    use_color,
+                    cfg.quiet,
+                    ndjson_progress,
+                    engine_name,
+                    mut pb,
+                    mut out_file,
+                    mut warnings,
+                    mut host_done_emitted,
+                    mut last_ndjson_progress_ns,
+                )?
+            })?
+        }
     } catch {
         CallbackStop.BrokenPipe => {
             pb.clear()
@@ -562,7 +731,7 @@ priv fn run_app_with_signal_fd(args: Vec<str>, override_signal_fd: Option<i32>) 
                         scan_targets[i].ip,
                         outcome.hosts[i].counts,
                         outcome.hosts[i].duration_ms,
-                        ENGINE_NAME,
+                        engine_name,
                         true,
                     )
                     let _ = try {
@@ -592,6 +761,14 @@ priv fn run_app_with_signal_fd(args: Vec<str>, override_signal_fd: Option<i32>) 
             }
         }
         let _ = close_ok
+        if exit_code == 0 && !outcome.interrupted && !cfg.no_nmap && !cfg.quiet {
+            return run_nmap_handoff(
+                cfg.nmap_path,
+                scan_targets,
+                outcome.hosts,
+                cfg.nmap_args,
+            )
+        }
         return exit_code
     }
 
@@ -635,7 +812,7 @@ priv fn run_app_with_signal_fd(args: Vec<str>, override_signal_fd: Option<i32>) 
     let json_hosts = build_final_json_hosts(scan_targets, outcome.hosts)
     let report = bloodscan.output.JsonScanReport {
         version: VERSION,
-        engine: ENGINE_NAME,
+        engine: engine_name,
         requested_mode: cfg.mode.as_str(),
         started_at: started_at,
         duration_ms: outcome.duration_ms,
@@ -687,21 +864,25 @@ pub fn main() -> u8
         std.sys.Clock,
         std.sys.Signals,
         std.sys.Process,
+        std.sys.Tty,
+        std.sys.Random,
     }
 {
-    let sigpipe_opt: Option<std.sys.SigpipeGuard> = try {
-        let g = std.sys.ignore_sigpipe_scoped()?
-        .Some(move g)
-    } catch {
-        std.os.Errno { .. } => .None,
+    provide { bloodscan.net.RawSockSys } {
+        let sigpipe_opt: Option<std.sys.SigpipeGuard> = try {
+            let g = std.sys.ignore_sigpipe_scoped()?
+            .Some(move g)
+        } catch {
+            std.os.Errno { .. } => .None,
+        }
+        let code = run_app(std.os.args())
+        restore_sigpipe(move sigpipe_opt)
+        code
     }
-    let code = run_app(std.os.args())
-    restore_sigpipe(move sigpipe_opt)
-    code
 }
 
 test "run_app returns exit 2 on invalid port" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, bloodscan.net.RawSockSys } {
         provide { std.sys.Stdio.Capture } {
             let rc = run_app(["127.0.0.1", "-p", "0"])
             assert rc == 2
@@ -711,10 +892,10 @@ test "run_app returns exit 2 on invalid port" {
     }
 }
 
-test "run_app returns exit 2 on syn mode in v0.1" {
-    provide { std.sys.Host } {
+test "run_app rejects syn mode with an IPv6 target" {
+    provide { std.sys.Host, bloodscan.net.RawSockSys } {
         provide { std.sys.Stdio.Capture } {
-            let rc = run_app(["127.0.0.1", "--mode", "syn"])
+            let rc = run_app(["::1", "--mode", "syn"])
             assert rc == 2
             let err = std.sys.Stdio.Capture.stderr_text()?
             assert err.contains("unsupported_mode")
@@ -723,7 +904,7 @@ test "run_app returns exit 2 on syn mode in v0.1" {
 }
 
 test "run_app returns exit 2 on ipv6 cidr" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, bloodscan.net.RawSockSys } {
         provide { std.sys.Stdio.Capture } {
             let rc = run_app(["2001:db8::/64", "-p", "80"])
             assert rc == 2
@@ -734,7 +915,7 @@ test "run_app returns exit 2 on ipv6 cidr" {
 }
 
 test "run_app scans loopback in json mode" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, bloodscan.net.RawSockSys } {
         provide { std.sys.Stdio.Capture } {
             let listener = std.sys.Net.listen(
                 std.sys.SocketAddr.localhost(0),
@@ -790,7 +971,7 @@ test "is_color_enabled disables color for TERM=dumb, NO_COLOR, mono, and non-TTY
 }
 
 test "run_app emits target_excluded warning in human, json, and ndjson modes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, bloodscan.net.RawSockSys } {
         provide { std.sys.Dns.Memory, std.sys.Stdio.Capture } {
             std.sys.DnsTable.set("drop.test", ["198.51.100.7"])
 
@@ -853,6 +1034,10 @@ test "run_app marks interrupted host summary in human mode" {
         std.sys.MemFs,
         std.sys.Dns.Memory,
         std.sys.Signals.Test,
+        std.sys.Process.Test,
+        std.sys.Tty.Live,
+        std.sys.Random.Fixed,
+        bloodscan.net.RawSockSys,
         std.sim.SimClockStore,
         std.sim.SimNetStore,
         std.sim.SimTapeStore,
@@ -872,6 +1057,8 @@ test "run_app marks interrupted host summary in human mode" {
                 "10.255.255.1",
                 "-p",
                 "1-20",
+                "--mode",
+                "connect",
                 "--timeout",
                 "1000",
                 "--no-banner",

@@ -216,11 +216,7 @@ pub fn parse_cli_result(args: Vec<str>) -> CliParseResult fails { CliError } {
     } else if parsed.mode == "connect" {
         .Connect
     } else if parsed.mode == "syn" {
-        fail CliError {
-            exit_code: 2,
-            code: "unsupported_mode",
-            message: "syn mode is not supported in this version",
-        }
+        .Syn
     } else {
         fail invalid_option("invalid --mode value: ${parsed.mode}")
     }
@@ -534,13 +530,10 @@ test "rejects invalid combinations and missing targets" {
     assert unknown == "invalid_option"
 }
 
-test "rejects syn mode as unsupported" {
-    let error = try {
-        let _ = parse_cli(["192.0.2.1", "--mode", "syn"])?
-        CliError { exit_code: 0, code: "no_error", message: "" }
-    } catch { e => e }
-    assert error.exit_code == 2
-    assert error.code == "unsupported_mode"
+test "accepts syn mode and prints its canonical name" {
+    let c = parse_cli(["192.0.2.1", "--mode", "syn"])?
+    assert c.mode == .Syn
+    assert c.mode.as_str() == "syn"
 }
 
 test "handles help and version cleanly" {

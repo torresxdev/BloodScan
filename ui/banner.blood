@@ -1,0 +1,585 @@
+namespace bloodscan.ui
+
+/// Terminal banner colour capability selected from the environment.
+@derive(Copy, Eq)
+pub enum BannerColor {
+    Mono,
+    Color16,
+    Truecolor,
+}
+
+/// Minimum terminal width (visible columns) required for the 10-line art.
+pub const MIN_ART_WIDTH: u64 = 89
+
+/// Plain text used for the single-line compact header.
+pub const COMPACT_TEXT: str = "bloodscan: fast TCP port scanner"
+
+/// Embedded copy of assets/banner.txt (10 lines, 89 visible columns max).
+pub const BANNER_MONO: str = r#" ▄▄▄▄     ██▓      ▒█████    ▒█████   ▓█████▄    ██████   ▄████▄    ▄▄▄        ███▄    █
+▓█████▄  ▓██▒     ▒██▒  ██▒ ▒██▒  ██▒ ▒██▀ ██▌ ▒██    ▒  ▒██▀ ▀█   ▒████▄      ██ ▀█   █
+▒██▒ ▄██ ▒██░     ▒██░  ██▒ ▒██░  ██▒ ░██   █▌ ░ ▓██▄    ▒▓█    ▄  ▒██  ▀█▄   ▓██  ▀█ ██▒
+▒██░█▀   ▒██░     ▒██   ██░ ▒██   ██░ ░▓█▄   ▌   ▒   ██▒ ▒▓▓▄ ▄██▒ ░██▄▄▄▄██  ▓██▒  ▐▌██▒
+░▓█  ▀█▓ ░██████▒ ░ ████▓▒░ ░ ████▓▒░ ░▒████▓  ▒██████▒▒ ▒ ▓███▀ ░  ▓█   ▓██▒ ▒██░   ▓██░
+░▒▓███▀▒ ░ ▒░▓  ░ ░ ▒░▒░▒░  ░ ▒░▒░▒░   ▒▒▓  ▒  ▒ ▒▓▒ ▒ ░ ░ ░▒ ▒  ░  ▒▒   ▓▒█░ ░ ▒░   ▒ ▒
+▒░▒   ░  ░ ░ ▒  ░   ░ ▒ ▒░    ░ ▒ ▒░   ░ ▒  ▒  ░ ░▒  ░ ░   ░  ▒      ▒   ▒▒ ░ ░ ░░   ░ ▒░
+ ░    ░    ░ ░    ░ ░ ░ ▒   ░ ░ ░ ▒    ░ ░  ░  ░  ░  ░   ░           ░   ▒       ░   ░ ░
+ ░           ░  ░     ░ ░       ░ ░      ░           ░   ░ ░             ░  ░          ░
+      ░                                ░                 ░
+"#
+
+/// Embedded copy of assets/banner_red_16.ans (16-colour ANSI).
+pub const BANNER_RED_16: str = r#"[1;31m ▄▄▄▄     ██▓      ▒█████    ▒█████   ▓█████▄    ██████   ▄████▄    ▄▄▄        ███▄    █[0m
+[1;31m▓█████▄  ▓██▒     ▒██▒  ██▒ ▒██▒  ██▒ ▒██▀ ██▌ ▒██    ▒  ▒██▀ ▀█   ▒████▄      ██ ▀█   █[0m
+[1;31m▒██▒ ▄██ ▒██░     ▒██░  ██▒ ▒██░  ██▒ ░██   █▌ ░ ▓██▄    ▒▓█    ▄  ▒██  ▀█▄   ▓██  ▀█ ██▒[0m
+[1;31m▒██░█▀   ▒██░     ▒██   ██░ ▒██   ██░ ░▓█▄   ▌   ▒   ██▒ ▒▓▓▄ ▄██▒ ░██▄▄▄▄██  ▓██▒  ▐▌██▒[0m
+[1;31m░▓█  ▀█▓ ░██████▒ ░ ████▓▒░ ░ ████▓▒░ ░▒████▓  ▒██████▒▒ ▒ ▓███▀ ░  ▓█   ▓██▒ ▒██░   ▓██░[0m
+[31m░▒▓███▀▒ ░ ▒░▓  ░ ░ ▒░▒░▒░  ░ ▒░▒░▒░   ▒▒▓  ▒  ▒ ▒▓▒ ▒ ░ ░ ░▒ ▒  ░  ▒▒   ▓▒█░ ░ ▒░   ▒ ▒[0m
+[31m▒░▒   ░  ░ ░ ▒  ░   ░ ▒ ▒░    ░ ▒ ▒░   ░ ▒  ▒  ░ ░▒  ░ ░   ░  ▒      ▒   ▒▒ ░ ░ ░░   ░ ▒░[0m
+[31m ░    ░    ░ ░    ░ ░ ░ ▒   ░ ░ ░ ▒    ░ ░  ░  ░  ░  ░   ░           ░   ▒       ░   ░ ░[0m
+[31m ░           ░  ░     ░ ░       ░ ░      ░           ░   ░ ░             ░  ░          ░[0m
+[31m      ░                                ░                 ░[0m
+"#
+
+/// Embedded copy of assets/banner_red.ans (24-bit truecolor ANSI).
+pub const BANNER_RED_TRUECOLOR: str = r#"[38;2;255;40;48m ▄▄▄▄     ██▓      ▒█████    ▒█████   ▓█████▄    ██████   ▄████▄    ▄▄▄        ███▄    █[0m
+[38;2;242;26;36m▓█████▄  ▓██▒     ▒██▒  ██▒ ▒██▒  ██▒ ▒██▀ ██▌ ▒██    ▒  ▒██▀ ▀█   ▒████▄      ██ ▀█   █[0m
+[38;2;226;18;30m▒██▒ ▄██ ▒██░     ▒██░  ██▒ ▒██░  ██▒ ░██   █▌ ░ ▓██▄    ▒▓█    ▄  ▒██  ▀█▄   ▓██  ▀█ ██▒[0m
+[38;2;208;14;26m▒██░█▀   ▒██░     ▒██   ██░ ▒██   ██░ ░▓█▄   ▌   ▒   ██▒ ▒▓▓▄ ▄██▒ ░██▄▄▄▄██  ▓██▒  ▐▌██▒[0m
+[38;2;190;12;24m░▓█  ▀█▓ ░██████▒ ░ ████▓▒░ ░ ████▓▒░ ░▒████▓  ▒██████▒▒ ▒ ▓███▀ ░  ▓█   ▓██▒ ▒██░   ▓██░[0m
+[38;2;176;14;26m░▒▓███▀▒ ░ ▒░▓  ░ ░ ▒░▒░▒░  ░ ▒░▒░▒░   ▒▒▓  ▒  ▒ ▒▓▒ ▒ ░ ░ ░▒ ▒  ░  ▒▒   ▓▒█░ ░ ▒░   ▒ ▒[0m
+[38;2;164;16;28m▒░▒   ░  ░ ░ ▒  ░   ░ ▒ ▒░    ░ ▒ ▒░   ░ ▒  ▒  ░ ░▒  ░ ░   ░  ▒      ▒   ▒▒ ░ ░ ░░   ░ ▒░[0m
+[38;2;152;18;28m ░    ░    ░ ░    ░ ░ ░ ▒   ░ ░ ░ ▒    ░ ░  ░  ░  ░  ░   ░           ░   ▒       ░   ░ ░[0m
+[38;2;140;18;28m ░           ░  ░     ░ ░       ░ ░      ░           ░   ░ ░             ░  ░          ░[0m
+[38;2;128;18;28m      ░                                ░                 ░[0m
+"#
+
+/// True when TERM is unset, empty, or `dumb` (no usable terminal features).
+pub fn term_is_dumb(term: Option<str>) -> bool {
+    match term {
+        .None => true,
+        .Some(value) => value.is_empty() || std.text.eq_ignore_ascii_case(value, "dumb"),
+    }
+}
+
+/// Selects the banner colour variant: `--mono`/NO_COLOR -> mono,
+/// COLORTERM=truecolor|24bit -> truecolor, color-capable TERM -> 16-colour,
+/// otherwise mono.
+priv fn select_color(
+    mono: bool,
+    no_color: bool,
+    colorterm: Option<str>,
+    term: Option<str>,
+) -> BannerColor {
+    if mono || no_color {
+        return .Mono
+    }
+    match colorterm {
+        .Some(value) => {
+            if std.text.eq_ignore_ascii_case(value, "truecolor")
+                || std.text.eq_ignore_ascii_case(value, "24bit")
+            {
+                return .Truecolor
+            }
+        }
+        .None => (),
+    }
+    match term {
+        .Some(value) => {
+            let lowered = std.text.ascii_lower_str(value)
+            if !lowered.is_empty() && lowered != "dumb" && lowered.contains("color") {
+                return .Color16
+            }
+        }
+        .None => (),
+    }
+    .Mono
+}
+
+/// Whether the banner should be shown on stderr (independent of width/colour).
+/// Auto requires stderr to be a TTY with a usable TERM; Always (--banner)
+/// overrides those two checks but is still suppressed by --quiet, structured
+/// output modes, and --no-banner (Never).
+priv fn should_show(
+    pref: bloodscan.BannerPref,
+    is_tty: bool,
+    quiet: bool,
+    human: bool,
+    term: Option<str>,
+) -> bool {
+    if quiet || !human {
+        return false
+    }
+    match pref {
+        .Never => false,
+        .Always => true,
+        .Auto => is_tty && !term_is_dumb(term),
+    }
+}
+
+/// Parses a positive terminal width from text such as `COLUMNS`.
+priv fn parse_width(raw: str) -> Option<u64> {
+    let cols = try {
+        std.num.parse_u64(raw.trim())?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow {} => return .None,
+    }
+    if cols > 0 {
+        .Some(cols)
+    } else {
+        .None
+    }
+}
+
+priv fn compact_line(color: BannerColor) -> str {
+    let out = ""
+    match color {
+        .Mono => (),
+        .Color16 => out.push("\x1b[1;31m"),
+        .Truecolor => out.push("\x1b[38;2;255;40;48m"),
+    }
+    out.push(COMPACT_TEXT)
+    match color {
+        .Mono => (),
+        .Color16 => out.push("\x1b[0m"),
+        .Truecolor => out.push("\x1b[0m"),
+    }
+    out.push("\n")
+    out
+}
+
+/// Pure banner renderer: returns the exact bytes to write to stderr, or None
+/// when the banner is suppressed by flags/mode/visibility. Width below 89 or
+/// unknown renders the single compact header line.
+priv fn render_banner(
+    pref: bloodscan.BannerPref,
+    is_tty: bool,
+    quiet: bool,
+    human: bool,
+    mono: bool,
+    no_color: bool,
+    term: Option<str>,
+    colorterm: Option<str>,
+    width: Option<u64>,
+) -> Option<str> {
+    if !should_show(pref, is_tty, quiet, human, term) {
+        return .None
+    }
+    let color = select_color(mono, no_color, colorterm, term)
+    match width {
+        .Some(cols) if cols >= MIN_ART_WIDTH => .Some(match color {
+            .Mono => BANNER_MONO.clone(),
+            .Color16 => BANNER_RED_16.clone(),
+            .Truecolor => BANNER_RED_TRUECOLOR.clone(),
+        }),
+        _ => .Some(compact_line(color)),
+    }
+}
+
+/// Determines terminal width from `/dev/tty` via `Tty.winsize`, falling back
+/// to `COLUMNS`. Returns None when unknown.
+pub fn detect_width() -> Option<u64>
+    needs { std.sys.Fs, std.sys.Tty, std.sys.Env }
+{
+    let tty_cols: u64 = try {
+        let fd = std.sys.Fs.open("/dev/tty", std.sys.OpenHow.Read)?
+        let cols = try {
+            let size = std.sys.Tty.winsize(fd)?
+            size.cols.to_u64()
+        } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        std.sys.Fs.close_quiet(fd)
+        cols
+    } catch {
+        std.sys.IoError { .. } => 0,
+    }
+    if tty_cols > 0 {
+        return .Some(tty_cols)
+    }
+    match std.sys.Env.var("COLUMNS") {
+        .None => .None,
+        .Some(raw) => parse_width(raw),
+    }
+}
+
+/// Inputs for emitting the banner (all CLI-derived).
+@derive(Copy)
+pub struct BannerOptions {
+    pub pref: bloodscan.BannerPref,
+    pub quiet: bool,
+    pub human: bool,
+    pub mono: bool,
+}
+
+/// Writes the banner to stderr when enabled. Stdout is never touched and
+/// stderr write failures are dropped.
+pub fn maybe_emit(
+    opts: BannerOptions,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Tty, std.sys.Stdio } {
+    let is_tty = std.sys.Stdio.is_tty(2)
+    let term_opt = std.sys.Env.var("TERM")
+    if !should_show(opts.pref, is_tty, opts.quiet, opts.human, term_opt) {
+        return
+    }
+    let no_color = std.sys.Env.var("NO_COLOR") is .Some(_)
+    let colorterm_opt = std.sys.Env.var("COLORTERM")
+    let width = detect_width()
+    let rendered = render_banner(
+        opts.pref,
+        is_tty,
+        opts.quiet,
+        opts.human,
+        opts.mono,
+        no_color,
+        term_opt,
+        colorterm_opt,
+        width,
+    )
+    match rendered {
+        .None => (),
+        .Some(text) => {
+            let bytes = std.bytes.of_str(text)
+            std.sys.Stdio.write_err_bytes(bytes) ?? ()
+        },
+    }
+}
+
+test "embedded banner consts match asset files byte for byte" {
+    // Requires running `blood test` from the repository root (CI does this).
+    provide { std.sys.Host } {
+        assert BANNER_MONO == std.sys.Fs.read_text("assets/banner.txt")?
+        assert BANNER_RED_16 == std.sys.Fs.read_text("assets/banner_red_16.ans")?
+        assert BANNER_RED_TRUECOLOR == std.sys.Fs.read_text("assets/banner_red.ans")?
+    }
+}
+
+test "banner consts have ten lines and expected escapes" {
+    assert BANNER_MONO.lines().len() == 10
+    assert BANNER_RED_16.lines().len() == 10
+    assert BANNER_RED_TRUECOLOR.lines().len() == 10
+    assert BANNER_MONO.ends_with("\n")
+    assert BANNER_RED_16.ends_with("\x1b[0m\n")
+    assert BANNER_RED_TRUECOLOR.ends_with("\x1b[0m\n")
+    assert BANNER_RED_16.starts_with("\x1b[1;31m")
+    assert BANNER_RED_TRUECOLOR.starts_with("\x1b[38;2;255;40;48m")
+    assert !BANNER_MONO.contains("\x1b")
+}
+
+test "select color honors mono no color colorterm and term" {
+    assert select_color(false, false, .Some("truecolor"), .Some("xterm-256color"))
+        == .Truecolor
+    assert select_color(false, false, .Some("24bit"), .Some("dumb")) == .Truecolor
+    assert select_color(true, false, .Some("truecolor"), .Some("xterm-256color"))
+        == .Mono
+    assert select_color(false, true, .Some("truecolor"), .Some("xterm-256color"))
+        == .Mono
+    assert select_color(false, false, .None, .Some("xterm-256color")) == .Color16
+    assert select_color(false, false, .Some("yes"), .Some("screen-256color"))
+        == .Color16
+    assert select_color(false, false, .None, .Some("xterm")) == .Mono
+    assert select_color(false, false, .None, .Some("dumb")) == .Mono
+    assert select_color(false, false, .None, .None) == .Mono
+}
+
+test "parse width accepts positive integers only" {
+    assert parse_width("89") == .Some(89)
+    assert parse_width(" 80 ") == .Some(80)
+    assert parse_width("0") == .None
+    assert parse_width("abc") == .None
+    assert parse_width("") == .None
+}
+
+test "banner width selects art at 89 and compact below or unknown" {
+    let art = render_banner(
+        .Auto,
+        true,
+        false,
+        true,
+        false,
+        false,
+        .Some("xterm-256color"),
+        .None,
+        .Some(89),
+    )
+    match art {
+        .Some(text) => assert text == BANNER_RED_16,
+        .None => assert false,
+    }
+    let wide = render_banner(
+        .Auto,
+        true,
+        false,
+        true,
+        false,
+        false,
+        .Some("xterm-256color"),
+        .None,
+        .Some(120),
+    )
+    match wide {
+        .Some(text) => assert text == BANNER_RED_16,
+        .None => assert false,
+    }
+    let narrow79 = render_banner(
+        .Auto,
+        true,
+        false,
+        true,
+        false,
+        false,
+        .Some("xterm-256color"),
+        .None,
+        .Some(79),
+    )
+    match narrow79 {
+        .Some(text) => assert text == "\x1b[1;31mbloodscan: fast TCP port scanner\x1b[0m\n",
+        .None => assert false,
+    }
+    let narrow80 = render_banner(
+        .Auto,
+        true,
+        false,
+        true,
+        false,
+        false,
+        .Some("xterm-256color"),
+        .None,
+        .Some(80),
+    )
+    match narrow80 {
+        .Some(text) => assert text == "\x1b[1;31mbloodscan: fast TCP port scanner\x1b[0m\n",
+        .None => assert false,
+    }
+    let unknown = render_banner(
+        .Auto,
+        true,
+        false,
+        true,
+        true,
+        false,
+        .Some("xterm-256color"),
+        .None,
+        .None,
+    )
+    match unknown {
+        .Some(text) => assert text == "bloodscan: fast TCP port scanner\n",
+        .None => assert false,
+    }
+}
+
+test "banner variants honor mono no_color truecolor and TERM" {
+    let truecolor = render_banner(
+        .Auto,
+        true,
+        false,
+        true,
+        false,
+        false,
+        .Some("xterm-256color"),
+        .Some("truecolor"),
+        .Some(89),
+    )
+    match truecolor {
+        .Some(text) => assert text == BANNER_RED_TRUECOLOR,
+        .None => assert false,
+    }
+    let truecolor24 = render_banner(
+        .Auto,
+        true,
+        false,
+        true,
+        false,
+        false,
+        .Some("xterm-256color"),
+        .Some("24bit"),
+        .Some(89),
+    )
+    match truecolor24 {
+        .Some(text) => assert text == BANNER_RED_TRUECOLOR,
+        .None => assert false,
+    }
+    let mono_flag = render_banner(
+        .Auto,
+        true,
+        false,
+        true,
+        true,
+        false,
+        .Some("xterm-256color"),
+        .Some("truecolor"),
+        .Some(89),
+    )
+    match mono_flag {
+        .Some(text) => assert text == BANNER_MONO,
+        .None => assert false,
+    }
+    let no_color = render_banner(
+        .Auto,
+        true,
+        false,
+        true,
+        false,
+        true,
+        .Some("xterm-256color"),
+        .Some("truecolor"),
+        .Some(89),
+    )
+    match no_color {
+        .Some(text) => assert text == BANNER_MONO,
+        .None => assert false,
+    }
+    let plain_term = render_banner(
+        .Auto,
+        true,
+        false,
+        true,
+        false,
+        false,
+        .Some("xterm"),
+        .None,
+        .Some(89),
+    )
+    match plain_term {
+        .Some(text) => assert text == BANNER_MONO,
+        .None => assert false,
+    }
+}
+
+test "banner visibility gates tty term quiet structured and flags" {
+    let dummy: Option<u64> = .Some(89)
+    assert render_banner(
+        .Auto,
+        false,
+        false,
+        true,
+        false,
+        false,
+        .Some("xterm-256color"),
+        .None,
+        dummy,
+    ).is_none()
+    assert render_banner(
+        .Auto,
+        true,
+        false,
+        true,
+        false,
+        false,
+        .Some("dumb"),
+        .None,
+        dummy,
+    ).is_none()
+    assert render_banner(
+        .Auto,
+        true,
+        false,
+        true,
+        false,
+        false,
+        .Some(""),
+        .None,
+        dummy,
+    ).is_none()
+    assert render_banner(
+        .Auto,
+        true,
+        false,
+        true,
+        false,
+        false,
+        .None,
+        .None,
+        dummy,
+    ).is_none()
+    assert render_banner(
+        .Auto,
+        true,
+        true,
+        true,
+        false,
+        false,
+        .Some("xterm-256color"),
+        .None,
+        dummy,
+    ).is_none()
+    assert render_banner(
+        .Auto,
+        true,
+        false,
+        false,
+        false,
+        false,
+        .Some("xterm-256color"),
+        .None,
+        dummy,
+    ).is_none()
+    assert render_banner(
+        .Always,
+        true,
+        false,
+        false,
+        false,
+        false,
+        .Some("xterm-256color"),
+        .None,
+        dummy,
+    ).is_none()
+    assert render_banner(
+        .Never,
+        true,
+        false,
+        true,
+        false,
+        false,
+        .Some("xterm-256color"),
+        .None,
+        dummy,
+    ).is_none()
+    // --banner forces the banner even without a TTY or with TERM=dumb.
+    let forced = render_banner(
+        .Always,
+        false,
+        false,
+        true,
+        true,
+        false,
+        .Some("dumb"),
+        .None,
+        dummy,
+    )
+    match forced {
+        .Some(text) => assert text == BANNER_MONO,
+        .None => assert false,
+    }
+}
+
+test "maybe_emit writes banner to stderr only and stays off stdout" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs } {
+            std.sys.Stdio.Capture.set_tty(true)
+            std.sys.Env.Test.set("TERM", "xterm-256color")
+            std.sys.Env.Test.set("COLUMNS", "89")
+            maybe_emit(BannerOptions { pref: .Auto, quiet: false, human: true, mono: false })
+            assert std.sys.Stdio.Capture.stderr_text()? == BANNER_RED_16
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+
+            std.sys.Stdio.Capture.clear_stderr()
+            std.sys.Env.Test.set("TERM", "dumb")
+            maybe_emit(BannerOptions { pref: .Auto, quiet: false, human: true, mono: false })
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+            std.sys.Stdio.Capture.clear_stderr()
+            std.sys.Env.Test.set("TERM", "xterm-256color")
+            maybe_emit(BannerOptions { pref: .Auto, quiet: false, human: false, mono: false })
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+            std.sys.Stdio.Capture.clear_stderr()
+            std.sys.Env.Test.set("NO_COLOR", "1")
+            std.sys.Stdio.Capture.set_tty(true)
+            maybe_emit(BannerOptions { pref: .Auto, quiet: false, human: true, mono: false })
+            assert std.sys.Stdio.Capture.stderr_text()? == BANNER_MONO
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+        }
+    }
+}
