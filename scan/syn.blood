@@ -1162,31 +1162,39 @@ test "parse listening ports extracts ipv4 and ipv6 LISTEN sockets" {
 
 test "collect busy ports extracts listeners and respects bounded buffer" {
     provide { std.sys.Host, bloodscan.net.RawSockSys } {
-        let listener = std.sys.Net.listen(
-            std.sys.SocketAddr.localhost(0u16),
-            std.sys.ListenOptions { backlog: 4 },
-        )?
-        defer std.sys.Net.close_quiet(move listener)
-        let port = std.sys.Net.local_port(listener)?
-
         let empty: [u16; 0] = []
         assert collect_busy_ports(mut empty) == 0u64
 
         let full: [u16; 1024] = [0u16; 1024]
-        let count = collect_busy_ports(mut full)
-        assert count >= 1u64
-        let found = false
-        let i: u64 = 0
-        while i < count {
-            if full[i] == port {
-                found = true
-            }
-            i += 1
-        }
-        assert found
+        if std.os.target() is .Linux {
+            let listener = std.sys.Net.listen(
+                std.sys.SocketAddr.localhost(0u16),
+                std.sys.ListenOptions { backlog: 4 },
+            )?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
 
-        let one: [u16; 1] = [0u16; 1]
-        assert collect_busy_ports(mut one) == 1u64
+            let count = collect_busy_ports(mut full)
+            assert count >= 1u64
+            let found = false
+            let i: u64 = 0
+            while i < count {
+                if full[i] == port {
+                    found = true
+                }
+                i += 1
+            }
+            assert found
+
+            let one: [u16; 1] = [0u16; 1]
+            assert collect_busy_ports(mut one) == 1u64
+        } else {
+            // Non-Linux builds use the EOPNOTSUPP stub and fall back to no
+            // busy-port exclusions; the pure parser tests cover extraction.
+            assert collect_busy_ports(mut full) == 0u64
+            let one: [u16; 1] = [0u16; 1]
+            assert collect_busy_ports(mut one) == 0u64
+        }
     }
 }
 
